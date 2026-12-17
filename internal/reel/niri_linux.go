@@ -56,25 +56,29 @@ func niriJSON(raw []byte, out any) error {
 	return dec.Decode(out)
 }
 func (s *niriFeed) apply(raw []byte) error {
+	_, e := s.applyEvent(raw)
+	return e
+}
+func (s *niriFeed) applyEvent(raw []byte) (string, error) {
 	var envelope struct {
 		Event string `json:"event"`
 	}
 	if len(raw) > feedMessageMax || json.Unmarshal(raw, &envelope) != nil {
-		return fmt.Errorf("invalid feed message")
+		return "", fmt.Errorf("invalid feed message")
 	}
 	switch envelope.Event {
 	case "snapshot":
 		var v feedSnapshot
 		if niriJSON(raw, &v) != nil || len(v.Recordings) > feedItemsMax || (v.Observation != "fresh" && v.Observation != "stale") || (v.Coverage != "complete" && v.Coverage != "truncated") || (v.HolderChecks != "complete" && v.HolderChecks != "truncated") {
-			return fmt.Errorf("invalid feed snapshot")
+			return "", fmt.Errorf("invalid feed snapshot")
 		}
 		rows := map[string]feedRecording{}
 		for _, r := range v.Recordings {
 			if !validTargetKey.MatchString(r.Key) {
-				return fmt.Errorf("invalid feed key")
+				return "", fmt.Errorf("invalid feed key")
 			}
 			if _, ok := rows[r.Key]; ok {
-				return fmt.Errorf("duplicate feed key")
+				return "", fmt.Errorf("duplicate feed key")
 			}
 			rows[r.Key] = r
 		}
@@ -82,33 +86,33 @@ func (s *niriFeed) apply(raw []byte) error {
 	case "change":
 		var v feedChange
 		if niriJSON(raw, &v) != nil || !s.initialized || v.Sequence != s.sequence+1 || v.Observation != "fresh" || !validTargetKey.MatchString(v.Key) {
-			return fmt.Errorf("invalid feed change")
+			return "", fmt.Errorf("invalid feed change")
 		}
 		if v.Recording == nil {
 			delete(s.rows, v.Key)
 		} else {
 			if v.Recording.Key != v.Key {
-				return fmt.Errorf("invalid feed row")
+				return "", fmt.Errorf("invalid feed row")
 			}
 			s.rows[v.Key] = *v.Recording
 		}
 		if len(s.rows) > feedItemsMax {
-			return fmt.Errorf("too many feed rows")
+			return "", fmt.Errorf("too many feed rows")
 		}
 		s.sequence, s.observed, s.fresh = v.Sequence, v.ObservedAt, true
 	case "heartbeat":
 		var v feedHeartbeat
 		if niriJSON(raw, &v) != nil || !s.initialized || v.Sequence != s.sequence || (v.Observation != "fresh" && v.Observation != "stale") {
-			return fmt.Errorf("invalid feed heartbeat")
+			return "", fmt.Errorf("invalid feed heartbeat")
 		}
 		s.observed, s.fresh = v.ObservedAt, v.Observation == "fresh"
 	default:
-		return fmt.Errorf("feed unavailable")
+		return "", fmt.Errorf("feed unavailable")
 	}
 	if s.fresh && s.observed == nil {
-		return fmt.Errorf("missing observation time")
+		return "", fmt.Errorf("missing observation time")
 	}
-	return nil
+	return envelope.Event, nil
 }
 
 // Both regex and KDL escaping are necessary. Niri uses Rust regex; Go's quoted
@@ -117,9 +121,9 @@ func (s *niriFeed) apply(raw []byte) error {
 func niriString(s string) string {
 	return `"` + strings.NewReplacer(`\`, `\\`, `"`, `\"`).Replace(s) + `"`
 }
-func niriRender(s niriFeed, windows []niriWindow, backend, app, separator string, now time.Time, stale time.Duration) string {
-	if !s.initialized || !s.fresh || !s.complete || s.observed == nil || s.observed.After(now) || now.Sub(*s.observed) > stale {
-		return niriEmpty
+func niriEligible(s niriFeed, backend, separator string) []string {
+	if !s.initialized || !s.fresh || !s.complete || s.observed == nil {
+		return nil
 	}
 	eligible := func(r feedRecording) bool {
 		return r.Target != nil && r.Target.Backend == backend && validID.MatchString(r.ID) && activityText(r.Target.Instance, 512) && activityText(r.Target.Name, 256) && !strings.Contains(r.Target.Name, separator) && r.Health == "recording" && r.Status == "recording" && r.Metadata == "observed" && r.StatusSource == "persisted" && r.Suppression == "not-suppressed" && r.Holder == "reachable"
@@ -130,18 +134,32 @@ func niriRender(s niriFeed, windows []niriWindow, backend, app, separator string
 			counts[r.Target.Name]++
 		}
 	}
-	names := map[string]bool{}
-	for _, r := range s.rows {
-		if !eligible(r) || counts[r.Target.Name] != 1 {
-			continue
+	if len(counts) == 0 {
+		return nil
+	}
+	var candidates []string
+	for name, n := range counts {
+		if n == 1 {
+			candidates = append(candidates, name)
 		}
-		name := r.Target.Name
+	}
+	return candidates
+}
+func niriRenderCandidates(candidates []string, windows []niriWindow, app, separator string) string {
+	if len(candidates) == 0 {
+		return niriEmpty
+	}
+	names := map[string]bool{}
+	for _, name := range candidates {
 		for _, w := range windows {
 			if w.AppID == app && activityText(w.Title, 4096) && (w.Title == name || strings.HasPrefix(w.Title, name+separator)) {
 				names[name] = true
 				break
 			}
 		}
+	}
+	if len(names) == 0 {
+		return niriEmpty
 	}
 	sorted := make([]string, 0, len(names))
 	for name := range names {
@@ -155,6 +173,13 @@ func niriRender(s niriFeed, windows []niriWindow, backend, app, separator string
 		fmt.Fprintf(&b, "window-rule {\n    match app-id=%s title=%s\n    border {\n        on\n        active-color \"#ffff00\"\n        inactive-color \"#ffff00\"\n    }\n    focus-ring {\n        on\n        active-color \"#ffff00\"\n        inactive-color \"#ffff00\"\n    }\n}\n", niriString("^"+regexp.QuoteMeta(app)+"$"), niriString(pattern))
 	}
 	return b.String()
+}
+func niriRender(s niriFeed, windows []niriWindow, backend, app, separator string, now time.Time, stale time.Duration) string {
+	candidates := niriEligible(s, backend, separator)
+	if len(candidates) == 0 || s.observed.After(now) || now.Sub(*s.observed) > stale {
+		return niriEmpty
+	}
+	return niriRenderCandidates(candidates, windows, app, separator)
 }
 
 // Existing private directory plus a regular, private, owned leaf only. Resolve
@@ -305,15 +330,40 @@ func (b *niriBridge) connected(ctx context.Context, conn net.Conn) error {
 	}()
 	// Cancel the reader even when the caller's context is still live.
 	defer func() { cancel(); conn.Close(); <-done }()
-	ticker := time.NewTicker(b.interval)
-	defer ticker.Stop()
+	var ticker *time.Ticker
+	var tickerC <-chan time.Time
+	defer func() {
+		if ticker != nil {
+			ticker.Stop()
+		}
+	}()
+	syncTicker := func(active bool) {
+		switch {
+		case active && ticker == nil:
+			ticker = time.NewTicker(b.interval)
+			tickerC = ticker.C
+		case !active && ticker != nil:
+			ticker.Stop()
+			ticker = nil
+			tickerC = nil
+		}
+	}
 	state := niriFeed{}
+	isFreshNow := func(now time.Time) bool {
+		return state.initialized && state.fresh && state.complete && state.observed != nil && !state.observed.After(now) && now.Sub(*state.observed) <= b.stale
+	}
 	update := func() error {
+		now := time.Now()
+		candidates := niriEligible(state, b.backend, b.separator)
+		syncTicker(len(candidates) > 0)
+		if len(candidates) == 0 || state.observed.After(now) || now.Sub(*state.observed) > b.stale {
+			return b.publish(ctx, niriEmpty)
+		}
 		windows, e := niriWindows(ctx, b.run)
 		if e != nil {
 			return b.publish(ctx, niriEmpty)
 		}
-		return b.publish(ctx, niriRender(state, windows, b.backend, b.app, b.separator, time.Now(), b.stale))
+		return b.publish(ctx, niriRenderCandidates(candidates, windows, b.app, b.separator))
 	}
 	for {
 		select {
@@ -323,13 +373,19 @@ func (b *niriBridge) connected(ctx context.Context, conn net.Conn) error {
 			if !ok {
 				return fmt.Errorf("feed disconnected")
 			}
-			if e := state.apply(raw); e != nil {
+			wasFreshNow := isFreshNow(time.Now())
+			event, e := state.applyEvent(raw)
+			if e != nil {
 				return e
+			}
+			nowFresh := isFreshNow(time.Now())
+			if event == "heartbeat" && b.last != "" && nowFresh == wasFreshNow && (nowFresh || b.last == niriEmpty) {
+				continue
 			}
 			if e := update(); e != nil {
 				return e
 			}
-		case <-ticker.C:
+		case <-tickerC:
 			if e := update(); e != nil {
 				return e
 			}

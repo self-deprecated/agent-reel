@@ -85,6 +85,7 @@ func libraryLocate(root, id string, g *libraryGuard) (recordingLocation, error) 
 			return recordingLocation{}, e
 		}
 	} else {
+		g.usedRootScan = true
 		entries := g.rootEntries
 		if entries == nil {
 			entries, err = boundedLibraryEntries(root, g)
@@ -230,6 +231,7 @@ func libraryNames(root string, g *libraryGuard, limits ...int) (map[string]bool,
 			// bounded advisory reads do not consume/pin the paging guard;
 			// selected locations are checked again by g.locations.
 			if templates == nil {
+				g.usedLaunchTemplates = true
 				templates = map[string]string{}
 				for candidate := range names {
 					var launch launchSpec

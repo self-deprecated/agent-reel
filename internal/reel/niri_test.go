@@ -402,3 +402,169 @@ func TestNiriGeneratedSyntax(t *testing.T) {
 		t.Fatalf("Niri include syntax: %v\n%s", e, out)
 	}
 }
+
+func (f *niriFake) callCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return len(f.calls)
+}
+
+func TestNiriBridgeIdleSkipsNiriSubprocess(t *testing.T) {
+	dir, e := os.MkdirTemp("", "ar-niri-idle-")
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer os.RemoveAll(dir)
+	socket := filepath.Join(dir, "feed.sock")
+	ln, e := net.Listen("unix", socket)
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer ln.Close()
+	fake := &niriFake{windows: []niriWindow{{"alpha | pane", "kitty"}}}
+	path := filepath.Join(dir, "highlight.kdl")
+	bridge := niriBridge{socket: socket, output: path, backend: "zellij", app: "kitty", separator: " | ", interval: 10 * time.Millisecond, stale: 2 * time.Second, reload: false, run: fake.run}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- bridge.serve(ctx) }()
+
+	ln.(*net.UnixListener).SetDeadline(time.Now().Add(3 * time.Second))
+	conn, e := ln.Accept()
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer conn.Close()
+
+	// Send an idle snapshot containing stopped, paused, interrupted, wrong-backend,
+	// and ambiguous duplicate rows — none eligible to highlight.
+	stopped := niriTestRow(1, "alpha")
+	stopped.Status, stopped.Health, stopped.Suppression, stopped.Holder = "stopped", "none", "suppressed", "not-expected"
+	paused := niriTestRow(2, "beta")
+	paused.Status, paused.Health, paused.Suppression = "paused", "paused", "suppressed"
+	interrupted := niriTestRow(3, "gamma")
+	interrupted.Status, interrupted.Health, interrupted.Suppression, interrupted.Holder = "interrupted", "interrupted", "suppressed", "unreachable"
+	otherBackend := niriTestRow(4, "delta")
+	otherBackend.Target.Backend = "tmux"
+	dup1, dup2 := niriTestRow(5, "dup"), niriTestRow(6, "dup")
+
+	enc := json.NewEncoder(conn)
+	if e := enc.Encode(niriTestSnapshot(stopped, paused, interrupted, otherBackend, dup1, dup2)); e != nil {
+		t.Fatal(e)
+	}
+	// Send multiple heartbeats across >15 polling intervals while idle.
+	for i := 0; i < 6; i++ {
+		time.Sleep(25 * time.Millisecond)
+		now := time.Now()
+		if e := enc.Encode(feedHeartbeat{Event: "heartbeat", Sequence: 1, Observation: "fresh", ObservedAt: &now}); e != nil {
+			t.Fatal(e)
+		}
+	}
+	if calls := fake.callCount(); calls != 0 {
+		t.Fatalf("idle niri-highlight spawned niri %d times, want 0", calls)
+	}
+
+	// Transition alpha to live recording: niri is queried and highlight appears.
+	live := niriTestRow(1, "alpha")
+	now := time.Now()
+	if e := enc.Encode(feedChange{Event: "change", Sequence: 2, Observation: "fresh", ObservedAt: &now, Key: live.Key, Recording: &live}); e != nil {
+		t.Fatal(e)
+	}
+	niriWaitFile(t, path, true)
+	if fake.callCount() == 0 {
+		t.Fatal("active recording did not query niri")
+	}
+
+	// Transition alpha back to stopped: highlight clears immediately and polling stops.
+	now = time.Now()
+	if e := enc.Encode(feedChange{Event: "change", Sequence: 3, Observation: "fresh", ObservedAt: &now, Key: stopped.Key, Recording: &stopped}); e != nil {
+		t.Fatal(e)
+	}
+	niriWaitFile(t, path, false)
+	callsAfterStop := fake.callCount()
+	for i := 0; i < 6; i++ {
+		time.Sleep(25 * time.Millisecond)
+		now = time.Now()
+		if e := enc.Encode(feedHeartbeat{Event: "heartbeat", Sequence: 3, Observation: "fresh", ObservedAt: &now}); e != nil {
+			t.Fatal(e)
+		}
+	}
+	if calls := fake.callCount(); calls != callsAfterStop {
+		t.Fatalf("niri-highlight spawned niri %d extra times after returning to idle", calls-callsAfterStop)
+	}
+
+	cancel()
+	select {
+	case e := <-done:
+		if e != nil {
+			t.Fatal(e)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("shutdown blocked")
+	}
+}
+
+func TestNiriBridgeHeartbeatWhileActiveSkipsRedundantPoll(t *testing.T) {
+	dir, e := os.MkdirTemp("", "ar-niri-hb-")
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer os.RemoveAll(dir)
+	socket := filepath.Join(dir, "feed.sock")
+	ln, e := net.Listen("unix", socket)
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer ln.Close()
+	fake := &niriFake{windows: []niriWindow{{"alpha | pane", "kitty"}}}
+	path := filepath.Join(dir, "highlight.kdl")
+	// Long interval so only feed events drive updates during the test window.
+	bridge := niriBridge{socket: socket, output: path, backend: "zellij", app: "kitty", separator: " | ", interval: 5 * time.Second, stale: 5 * time.Second, reload: false, run: fake.run}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- bridge.serve(ctx) }()
+
+	ln.(*net.UnixListener).SetDeadline(time.Now().Add(3 * time.Second))
+	conn, e := ln.Accept()
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer conn.Close()
+
+	enc := json.NewEncoder(conn)
+	if e := enc.Encode(niriTestSnapshot(niriTestRow(1, "alpha"))); e != nil {
+		t.Fatal(e)
+	}
+	niriWaitFile(t, path, true)
+	if calls := fake.callCount(); calls != 1 {
+		t.Fatalf("initial active snapshot calls=%d, want 1", calls)
+	}
+	// Fresh heartbeats while active must not trigger extra niri subprocesses.
+	for i := 0; i < 5; i++ {
+		now := time.Now()
+		if e := enc.Encode(feedHeartbeat{Event: "heartbeat", Sequence: 1, Observation: "fresh", ObservedAt: &now}); e != nil {
+			t.Fatal(e)
+		}
+	}
+	// Send a stale heartbeat to act as a synchronization barrier and verify
+	// clearing on staleness also needs zero niri subprocess calls.
+	old := time.Now().Add(-time.Hour)
+	if e := enc.Encode(feedHeartbeat{Event: "heartbeat", Sequence: 1, Observation: "stale", ObservedAt: &old}); e != nil {
+		t.Fatal(e)
+	}
+	niriWaitFile(t, path, false)
+	if calls := fake.callCount(); calls != 1 {
+		t.Fatalf("heartbeats and stale clear caused extra niri calls: got %d, want 1", calls)
+	}
+
+	cancel()
+	select {
+	case e := <-done:
+		if e != nil {
+			t.Fatal(e)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("shutdown blocked")
+	}
+}

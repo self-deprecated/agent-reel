@@ -13,6 +13,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/self-deprecated/agent-reel/internal/links"
 )
 
 const (
@@ -140,11 +142,32 @@ func listStorage(s *StorageState) string {
 // carries no bytes reaches nothing but the holder's end-of-input rejection, so
 // no holder version can be made to reconcile by a listing; the caller needs no
 // token and keeps projecting the persisted metadata it already read.
+func parseTargetIndexName(name string) (string, bool) {
+	if len(name) != 69 || !strings.HasSuffix(name, ".json") {
+		return "", false
+	}
+	for i := 0; i < 64; i++ {
+		c := name[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return "", false
+		}
+	}
+	return name[:64], true
+}
+
 func probeHolder(ctx context.Context, dir string, timeout time.Duration) string {
+	if ctx.Err() != nil {
+		return "timeout"
+	}
+	sock := filepath.Join(dir, "control.sock")
+	st, e := os.Lstat(sock)
+	if e != nil || st.Mode()&os.ModeSocket == 0 {
+		return "unreachable"
+	}
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	var dialer net.Dialer
-	conn, e := dialer.DialContext(ctx, "unix", filepath.Join(dir, "control.sock"))
+	conn, e := dialer.DialContext(ctx, "unix", sock)
 	if e != nil {
 		var ne net.Error
 		if ctx.Err() != nil || (errors.As(e, &ne) && ne.Timeout()) {
@@ -159,7 +182,7 @@ func probeHolder(ctx context.Context, dir string, timeout time.Duration) string 
 // listOne projects one target index entry. Per-entry metadata problems become
 // truthful row states; only budget, work and cancellation failures abort the
 // whole listing.
-func listOne(ctx context.Context, root, key string, budget *activityListBudget, probeUntil time.Time, limits listLimits) (listRecording, error) {
+func listOne(ctx context.Context, root, key string, budget *activityListBudget, probeUntil time.Time, limits listLimits) (listRecording, recordingLocation, bool, error) {
 	row := listRecording{Key: key, Metadata: "unavailable", Status: "unknown", StatusSource: "unknown", Suppression: "unknown", Holder: "not-checked", Diagnostic: "unknown", Storage: "unknown"}
 	fatal := func(e error) bool {
 		return errors.Is(e, errActivityListBudget) || errors.Is(e, errActivityListWork) || ctx.Err() != nil
@@ -169,19 +192,19 @@ func listOne(ctx context.Context, root, key string, budget *activityListBudget, 
 	raw, e := g.read(filepath.Join(root, "targets", key+".json"), listIndexBytes)
 	if e != nil {
 		if fatal(e) {
-			return row, ctxOrError(ctx, e)
+			return row, recordingLocation{}, false, ctxOrError(ctx, e)
 		}
-		return row, nil
+		return row, recordingLocation{}, false, nil
 	}
 	var id string
 	if e = activityListJSON(raw, &id); e != nil || !validID.MatchString(id) {
-		return row, nil
+		return row, recordingLocation{}, false, nil
 	}
 	row.ID = id
 	s, dir, e := libraryStateAny(root, id, g)
 	if e != nil {
 		if fatal(e) {
-			return row, ctxOrError(ctx, e)
+			return row, recordingLocation{}, false, ctxOrError(ctx, e)
 		}
 		if errors.Is(e, errAmbiguousSealed) {
 			row.Reason = e.Error()
@@ -189,14 +212,14 @@ func listOne(ctx context.Context, root, key string, budget *activityListBudget, 
 		if errors.Is(e, errActivityListChanged) {
 			row.Metadata = "changed"
 		}
-		return row, nil
+		return row, recordingLocation{}, false, nil
 	}
 	if targetKey(s.Target) != key {
-		return row, nil
+		return row, recordingLocation{}, false, nil
 	}
 	if e = g.check(); e != nil {
 		if fatal(e) {
-			return row, ctxOrError(ctx, e)
+			return row, recordingLocation{}, false, ctxOrError(ctx, e)
 		}
 		if errors.Is(e, errAmbiguousSealed) {
 			row.Reason = e.Error()
@@ -204,14 +227,15 @@ func listOne(ctx context.Context, root, key string, budget *activityListBudget, 
 		if errors.Is(e, errActivityListChanged) {
 			row.Metadata = "changed"
 		}
-		return row, nil
+		return row, recordingLocation{}, false, nil
 	}
+	loc := g.locations[id]
 	if fe := requireVisualFormat(s.Format); fe != nil {
 		// A legacy raw recording is listed, never read further or probed: the
 		// reason is the one-line hint that every command refuses it.
 		row.Metadata, row.Reason = "unsupported", fe.Error()
 		row.Target = &libraryTarget{s.Target.Backend, s.Target.Instance, libraryText(s.Target.Name, 256)}
-		return row, nil
+		return row, loc, g.usedRootScan, nil
 	}
 	// Lifecycle, suppression and diagnostic come from the safely read persisted
 	// state only. The holder is never asked; its own commands and periodic
@@ -221,30 +245,21 @@ func listOne(ctx context.Context, root, key string, budget *activityListBudget, 
 	row.Status, row.StatusSource = listStatus(s.Status), "persisted"
 	row.Suppression, row.Diagnostic = listSuppression(s.Suppressed), listDiagnostic(s.Error)
 	row.Storage = listStorage(s.Storage)
-	loc, e := libraryLocate(root, id, g)
-	if e != nil {
-		if fatal(e) {
-			return row, e
-		}
-		row.Metadata = "unavailable"
-		row.Reason = shortDiagnostic(e.Error())
-		return row, nil
-	}
 	if loc.Kind == "sealed" {
 		row.Holder = "sealed"
-		return row, nil
+		return row, loc, g.usedRootScan, nil
 	}
 	if s.Status == "stopped" {
 		// A completed stop releases the holder; no socket is expected or probed.
 		row.Holder = "not-expected"
-		return row, nil
+		return row, loc, g.usedRootScan, nil
 	}
 	remaining := time.Until(probeUntil)
 	if remaining <= 0 {
-		return row, nil
+		return row, loc, g.usedRootScan, nil
 	}
 	row.Holder = probeHolder(ctx, dir, min(limits.probeTimeout, remaining))
-	return row, nil
+	return row, loc, g.usedRootScan, nil
 }
 
 // listRecordings enumerates the private target index, so every row is the
@@ -253,7 +268,11 @@ func listOne(ctx context.Context, root, key string, budget *activityListBudget, 
 // starts, stops, pauses, resumes, reconciles or persists anything, and it
 // sends no bytes to any holder: every row is the persisted metadata plus a
 // connect-only socket reachability check.
-func listRecordings(ctx context.Context, library, after string, limit int, limits listLimits) (report listReport, err error) {
+func listRecordings(ctx context.Context, library, after string, limit int, limits listLimits) (listReport, error) {
+	return listRecordingsCached(ctx, library, after, limit, limits, nil)
+}
+
+func listRecordingsCached(ctx context.Context, library, after string, limit int, limits listLimits, cache *listCache) (report listReport, err error) {
 	defer func() {
 		if err != nil {
 			report = listReport{}
@@ -275,6 +294,10 @@ func listRecordings(ctx context.Context, library, after string, limit int, limit
 		if e := g.directory(p); e != nil {
 			return report, e
 		}
+	}
+	sealName := contextSealName(ctx)
+	if cache != nil {
+		cache.prepare(root, sealName, g.files[root])
 	}
 	f, e := os.Open(dir)
 	if e != nil {
@@ -303,12 +326,12 @@ func listRecordings(ctx context.Context, library, after string, limit int, limit
 			if report.TargetsObserved > listTargetsMax {
 				return report, fmt.Errorf("target index enumeration limit")
 			}
-			match := listIndexName.FindStringSubmatch(entry.Name())
-			if match == nil || keys[match[1]] || entry.Type()&os.ModeType != 0 {
+			key, ok := parseTargetIndexName(entry.Name())
+			if !ok || keys[key] || entry.Type()&os.ModeType != 0 {
 				report.UnexpectedEntries++
 				continue
 			}
-			keys[match[1]] = true
+			keys[key] = true
 		}
 		if re == io.EOF {
 			break
@@ -325,14 +348,41 @@ func listRecordings(ctx context.Context, library, after string, limit int, limit
 	}
 	sort.Strings(ordered)
 	report.MoreObserved = len(ordered) > limit
+	pageKeys := ordered[:min(limit, len(ordered))]
 	probeUntil := time.Now().Add(limits.probeBudget)
-	for _, key := range ordered[:min(limit, len(ordered))] {
+	var wall time.Time
+	if cache != nil {
+		wall = cache.now()
+	}
+	for _, key := range pageKeys {
 		if e = g.budget.step(); e != nil {
 			return report, e
 		}
-		row, e := listOne(ctx, root, key, g.budget, probeUntil, limits)
-		if e != nil {
-			return report, e
+		var row listRecording
+		if cache != nil {
+			if cachedRow, probeDir, needsProbe, hit := cache.lookupRow(key, wall); hit {
+				row = cachedRow
+				if needsProbe {
+					remaining := time.Until(probeUntil)
+					if remaining > 0 {
+						row.Holder = probeHolder(ctx, probeDir, min(limits.probeTimeout, remaining))
+					}
+				}
+			} else {
+				readStart := cache.now()
+				var loc recordingLocation
+				var usedRootScan bool
+				row, loc, usedRootScan, e = listOne(ctx, root, key, g.budget, probeUntil, limits)
+				if e != nil {
+					return report, e
+				}
+				cache.storeRow(key, row, loc, usedRootScan, root, readStart)
+			}
+		} else {
+			row, _, _, e = listOne(ctx, root, key, g.budget, probeUntil, limits)
+			if e != nil {
+				return report, e
+			}
 		}
 		if row.Metadata == "observed" && row.Holder == "not-checked" {
 			report.HolderChecks = "truncated"
@@ -340,15 +390,33 @@ func listRecordings(ctx context.Context, library, after string, limit int, limit
 		report.Items = append(report.Items, row)
 		report.NextAfter = key
 	}
+	if cache != nil {
+		cache.pruneRows(pageKeys)
+	}
 	if e = g.check(); e != nil {
 		return report, e
 	}
-	if grouping, ge := linkGrouping(root, contextSealName(ctx)); ge == nil {
+	var grouping links.Grouping
+	var ge error
+	if cache != nil {
+		grouping, ge = cache.linkGrouping(root, sealName)
+	} else {
+		grouping, ge = linkGrouping(root, sealName)
+	}
+	if ge == nil {
 		for i := range report.Items {
 			// Only linked recordings gain the fields; other rows keep their shape.
 			if id := report.Items[i].ID; id != "" && report.Items[i].Metadata == "observed" && grouping.Role(id) != "standalone" {
 				report.Items[i].Role, report.Items[i].Parent = grouping.Role(id), grouping.ParentOf[id]
 			}
+		}
+	}
+	if cache != nil {
+		if size, ok := cache.cachedOutputSize(report); ok {
+			if size > limits.outputMax {
+				return report, fmt.Errorf("listing output limit")
+			}
+			return report, ctx.Err()
 		}
 	}
 	encoded, e := json.Marshal(report)
@@ -357,6 +425,9 @@ func listRecordings(ctx context.Context, library, after string, limit int, limit
 	}
 	if len(encoded)+1 > limits.outputMax {
 		return report, fmt.Errorf("listing output limit")
+	}
+	if cache != nil {
+		cache.rememberOutputSize(report, len(encoded)+1)
 	}
 	return report, ctx.Err()
 }

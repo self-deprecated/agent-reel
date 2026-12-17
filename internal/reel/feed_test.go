@@ -19,6 +19,14 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/self-deprecated/agent-reel/internal/activitystore"
+	"github.com/self-deprecated/agent-reel/internal/archive"
+	"github.com/self-deprecated/agent-reel/internal/links"
+	"github.com/self-deprecated/agent-reel/internal/seal"
+	"github.com/self-deprecated/agent-reel/internal/visualcapture"
+	"github.com/self-deprecated/agent-reel/internal/visualstore"
+	"github.com/self-deprecated/agent-reel/internal/visualtime"
 )
 
 // These tests drive the feed with synthetic temporary libraries, fake holder
@@ -1110,6 +1118,367 @@ func TestFeedHealthDerivation(t *testing.T) {
 	} {
 		if got := feedHealth(tc.row, tc.fresh); got != tc.want {
 			t.Fatalf("%s/%s fresh=%v: %s != %s", tc.row.Status, tc.row.Holder, tc.fresh, got, tc.want)
+		}
+	}
+}
+
+func feedSealFixture(t testing.TB, store *Store, target Target) (State, string) {
+	t.Helper()
+	state, err := store.create(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir, err := store.dir(state.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	start := time.Date(2026, 9, 21, 10, 0, 0, 0, time.UTC)
+	end := start.Add(time.Second)
+	state.Status = "stopped"
+	state.Suppressed = true
+	state.Segments = []Segment{{Launched: true, Number: 1, Path: visualcapture.StoreDirName, Started: start, Ended: &end}}
+	state.Events = []Event{{ID: state.ID + ":1", Kind: "start", At: start, Segment: 1}}
+	if err = store.save(state); err != nil {
+		t.Fatal(err)
+	}
+	vsDir := filepath.Join(dir, visualcapture.StoreDirName)
+	vs, err := visualstore.Create(vsDir, archive.Identity{Recording: state.ID, Segment: 1, Backend: target.Backend, Instance: target.Instance})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = vs.BeginSegment(1, archive.Geometry{Columns: 16, Rows: 4}, visualcapture.Precision); err != nil {
+		t.Fatal(err)
+	}
+	p1 := visualtime.Point{Line: 1, At: 0, Known: true}
+	if _, err = vs.Record(visualstore.View{Segment: 1, Point: p1, Screen: visualScreen("sealed")}); err != nil {
+		t.Fatal(err)
+	}
+	p2 := visualtime.Point{Line: 2, At: visualtime.Time(time.Second), Known: true}
+	if err = vs.Event(visualstore.Event{Segment: 1, Point: p2, Kind: visualstore.EventExit, Data: "0"}); err != nil {
+		t.Fatal(err)
+	}
+	if err = vs.Complete(visualtime.Cutoff{Segment: 1, Source: p2, Presentations: 1, Events: 1, SourceComplete: true}); err != nil {
+		t.Fatal(err)
+	}
+	if err = vs.Close(); err != nil {
+		t.Fatal(err)
+	}
+	r, err := visualstore.OpenReader(vsDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sel, err := r.Snapshot(context.Background())
+	_ = r.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	ack := visualcapture.Acknowledged{
+		Format:     visualstore.Format,
+		Views:      sel.ViewSeq,
+		Chain:      sel.Chain,
+		SourceEnds: map[int]visualtime.Time{1: p2.At},
+		Segment:    sel.Cutoff.Segment,
+		Complete:   true,
+	}
+	if err = visualcapture.WriteAcknowledged(filepath.Join(dir, visualcapture.AcknowledgedName), ack); err != nil {
+		t.Fatal(err)
+	}
+	sealedPath := filepath.Join(store.Root, state.ID+".areel")
+	opts := seal.Options{Limits: visualstore.DefaultLimits(), ActivityLimits: activitystore.DefaultLimits(), Sealer: "test"}
+	if _, err = seal.Seal(context.Background(), seal.Source{RecordingDir: dir}, seal.Destination{Path: sealedPath}, opts); err != nil {
+		t.Fatal(err)
+	}
+	return state, sealedPath
+}
+
+func TestFeedIdleCacheHitsAndInvalidation(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("directory permissions do not bind root")
+	}
+	store := testStore(t)
+	runtime := feedRuntime(t)
+	sealedState, sealedPath := feedSealFixture(t, store, listTarget("sealed"))
+	if err := os.RemoveAll(filepath.Join(store.Root, "recordings", sealedState.ID)); err != nil {
+		t.Fatal(err)
+	}
+	idleState := listSecretState(t, store, listTarget("idle"), "interrupted")
+	liveState := listSecretState(t, store, listTarget("live"), "recording")
+	liveDir, _ := store.dir(liveState.ID)
+	liveSock := listFakeSocket(t, liveDir)
+
+	// Create a link manifest so linkGrouping caching is exercised too.
+	linkTime := time.Date(2026, 9, 21, 10, 0, 0, 0, time.UTC)
+	makeLink := func(id, child string) links.Link {
+		return links.Link{
+			ID:          id,
+			Kind:        links.KindRecording,
+			Ref:         links.Ref{Recording: child},
+			StartAnchor: &links.Anchor{ParentAt: &links.DeclaredAt{Segment: 1, At: "0"}, Precision: links.PrecisionDeclared},
+			Label:       id,
+			Origin:      "user",
+			CreatedAt:   linkTime,
+		}
+	}
+	if _, err := links.Update(store.Root, sealedState.ID, func(m *links.Manifest) error {
+		m.Links = append(m.Links, makeLink("child-1", idleState.ID))
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	clock := newFeedClock()
+	s, err := newFeedService(store.Root, runtime, feedLimitsFast(), clock.now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Advance wall clock past the racy-file grace window so stable files cache cleanly.
+	wall := time.Now().Add(10 * time.Second)
+	s.cache.wallNow = func() time.Time { return wall }
+
+	// First refresh populates the cache.
+	feedRefresh(t, s)
+	if s.cache.misses.Load() != 3 || s.cache.hits.Load() != 0 || s.cache.linkMisses.Load() != 1 || s.cache.linkHits.Load() != 0 {
+		t.Fatalf("after first refresh: misses=%d hits=%d linkMisses=%d linkHits=%d",
+			s.cache.misses.Load(), s.cache.hits.Load(), s.cache.linkMisses.Load(), s.cache.linkHits.Load())
+	}
+	file1, _ := feedFile(t, runtime)
+	rows1 := feedRows(t, file1.Recordings)
+	if rows1[targetKey(sealedState.Target)].Holder != "sealed" || rows1[targetKey(sealedState.Target)].Role != "parent" ||
+		rows1[targetKey(idleState.Target)].Role != "child" || rows1[targetKey(idleState.Target)].Parent != sealedState.ID ||
+		rows1[targetKey(liveState.Target)].Health != "recording" {
+		t.Fatalf("initial cached rows unexpected: %+v", rows1)
+	}
+
+	// Five unchanged refreshes must hit both the row cache and link grouping cache,
+	// while still probing the live holder socket and advancing observedAt.
+	for i := 0; i < 5; i++ {
+		clock.advance(2 * time.Second)
+		wall = wall.Add(2 * time.Second)
+		feedRefresh(t, s)
+	}
+	if s.cache.misses.Load() != 3 || s.cache.hits.Load() != 15 || s.cache.linkMisses.Load() != 1 || s.cache.linkHits.Load() != 5 {
+		t.Fatalf("after idle refreshes: misses=%d hits=%d linkMisses=%d linkHits=%d",
+			s.cache.misses.Load(), s.cache.hits.Load(), s.cache.linkMisses.Load(), s.cache.linkHits.Load())
+	}
+	if liveSock.connections.Load() < 6 || liveSock.bytes.Load() != 0 {
+		t.Fatalf("live holder probe skipped or sent bytes: conns=%d bytes=%d", liveSock.connections.Load(), liveSock.bytes.Load())
+	}
+	if v, _ := feedFile(t, runtime); v.ObservedAt == nil || !v.ObservedAt.Equal(clock.now()) || v.Sequence != 1 {
+		t.Fatalf("snapshot after idle hits: %+v", v)
+	}
+
+	// 1. Removing the live holder socket must be noticed immediately even on row cache hit.
+	if err := os.Remove(filepath.Join(liveDir, "control.sock")); err != nil {
+		t.Fatal(err)
+	}
+	clock.advance(2 * time.Second)
+	wall = wall.Add(2 * time.Second)
+	feedRefresh(t, s)
+	if rows := feedRows(t, func() []feedRecording { v, _ := feedFile(t, runtime); return v.Recordings }()); rows[targetKey(liveState.Target)].Health != "stalled" {
+		t.Fatalf("expected stalled after control.sock removal: %+v", rows[targetKey(liveState.Target)])
+	}
+
+	// 2. Persisted state transition invalidates only the modified target row.
+	liveState.Status, liveState.Suppressed = "paused", true
+	if err := store.save(liveState); err != nil {
+		t.Fatal(err)
+	}
+	wall = time.Now().Add(10 * time.Second)
+	clock.advance(2 * time.Second)
+	feedRefresh(t, s)
+	if rows := feedRows(t, func() []feedRecording { v, _ := feedFile(t, runtime); return v.Recordings }()); rows[targetKey(liveState.Target)].Health != "paused" {
+		t.Fatalf("expected paused after save: %+v", rows[targetKey(liveState.Target)])
+	}
+
+	// 3. Permission regression on a cached file is detected immediately.
+	idleDir, _ := store.dir(idleState.ID)
+	idleStatePath := filepath.Join(idleDir, "state.json")
+	if err := os.Chmod(idleStatePath, 0644); err != nil {
+		t.Fatal(err)
+	}
+	wall = time.Now().Add(10 * time.Second)
+	clock.advance(2 * time.Second)
+	feedRefresh(t, s)
+	if rows := feedRows(t, func() []feedRecording { v, _ := feedFile(t, runtime); return v.Recordings }()); rows[targetKey(idleState.Target)].Metadata != "unavailable" {
+		t.Fatalf("unsafe mode not detected: %+v", rows[targetKey(idleState.Target)])
+	}
+	if err := os.Chmod(idleStatePath, 0600); err != nil {
+		t.Fatal(err)
+	}
+	wall = time.Now().Add(10 * time.Second)
+	clock.advance(2 * time.Second)
+	feedRefresh(t, s)
+	if rows := feedRows(t, func() []feedRecording { v, _ := feedFile(t, runtime); return v.Recordings }()); rows[targetKey(idleState.Target)].Metadata != "observed" {
+		t.Fatalf("recovery after chmod failed: %+v", rows[targetKey(idleState.Target)])
+	}
+
+	// 4. Sealed file permission regression is detected immediately.
+	if err := os.Chmod(sealedPath, 0644); err != nil {
+		t.Fatal(err)
+	}
+	wall = time.Now().Add(10 * time.Second)
+	clock.advance(2 * time.Second)
+	feedRefresh(t, s)
+	if rows := feedRows(t, func() []feedRecording { v, _ := feedFile(t, runtime); return v.Recordings }()); rows[targetKey(sealedState.Target)].Metadata != "unavailable" {
+		t.Fatalf("unsafe sealed file not detected: %+v", rows[targetKey(sealedState.Target)])
+	}
+	if err := os.Chmod(sealedPath, 0600); err != nil {
+		t.Fatal(err)
+	}
+	wall = time.Now().Add(10 * time.Second)
+	clock.advance(2 * time.Second)
+	feedRefresh(t, s)
+	if rows := feedRows(t, func() []feedRecording { v, _ := feedFile(t, runtime); return v.Recordings }()); rows[targetKey(sealedState.Target)].Holder != "sealed" {
+		t.Fatalf("sealed recovery failed: %+v", rows[targetKey(sealedState.Target)])
+	}
+
+	// 5. Link manifest update invalidates the link grouping cache and rowsJSON.
+	if _, err := links.Update(store.Root, sealedState.ID, func(m *links.Manifest) error {
+		m.Links = append(m.Links, makeLink("child-2", liveState.ID))
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	wall = time.Now().Add(10 * time.Second)
+	clock.advance(2 * time.Second)
+	feedRefresh(t, s)
+	if rows := feedRows(t, func() []feedRecording { v, _ := feedFile(t, runtime); return v.Recordings }()); rows[targetKey(liveState.Target)].Role != "child" || rows[targetKey(liveState.Target)].Parent != sealedState.ID {
+		t.Fatalf("updated link role not reflected: %+v", rows[targetKey(liveState.Target)])
+	}
+
+	// 6. Sealing a previously unsealed recording invalidates its cached dir row.
+	newlySealed, _ := feedSealFixture(t, store, listTarget("to-seal"))
+	// Remove the .areel temporarily so it is cached as an unsealed directory first.
+	toSealPath := filepath.Join(store.Root, newlySealed.ID+".areel")
+	sealedBytes, err := os.ReadFile(toSealPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = os.Remove(toSealPath); err != nil {
+		t.Fatal(err)
+	}
+	wall = time.Now().Add(10 * time.Second)
+	clock.advance(2 * time.Second)
+	feedRefresh(t, s)
+	if rows := feedRows(t, func() []feedRecording { v, _ := feedFile(t, runtime); return v.Recordings }()); rows[targetKey(newlySealed.Target)].Holder != "not-expected" {
+		t.Fatalf("unsealed stopped row unexpected: %+v", rows[targetKey(newlySealed.Target)])
+	}
+	if err = os.WriteFile(toSealPath, sealedBytes, 0600); err != nil {
+		t.Fatal(err)
+	}
+	wall = time.Now().Add(10 * time.Second)
+	clock.advance(2 * time.Second)
+	feedRefresh(t, s)
+	if rows := feedRows(t, func() []feedRecording { v, _ := feedFile(t, runtime); return v.Recordings }()); rows[targetKey(newlySealed.Target)].Holder != "sealed" {
+		t.Fatalf("transition to sealed not detected: %+v", rows[targetKey(newlySealed.Target)])
+	}
+}
+
+func TestFeedIdleCacheRacyWindowPreventsStaleInPlaceWrite(t *testing.T) {
+	store := testStore(t)
+	runtime := feedRuntime(t)
+	rec := listSecretState(t, store, listTarget("racy"), "paused")
+	recDir, _ := store.dir(rec.ID)
+	clock := newFeedClock()
+	s, err := newFeedService(store.Root, runtime, feedLimitsFast(), clock.now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Real time.Now(): freshly created files are within the 2s grace window and must not cache yet.
+	feedRefresh(t, s)
+	if s.cache.hits.Load() != 0 {
+		t.Fatalf("unexpected hit on first refresh")
+	}
+	// Modify in place immediately (same inode, possibly same coarse kernel jiffy).
+	raw, err := os.ReadFile(filepath.Join(recDir, "state.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	updated := bytes.Replace(raw, []byte(`"paused"`), []byte(`"failed"`), 1)
+	if bytes.Equal(raw, updated) {
+		t.Fatal("failed to mutate state.json fixture")
+	}
+	if err = os.WriteFile(filepath.Join(recDir, "state.json"), updated, 0600); err != nil {
+		t.Fatal(err)
+	}
+	feedRefresh(t, s)
+	if s.cache.hits.Load() != 0 {
+		t.Fatalf("freshly written file was cached inside grace window (hits=%d)", s.cache.hits.Load())
+	}
+	if rows := feedRows(t, func() []feedRecording { v, _ := feedFile(t, runtime); return v.Recordings }()); rows[targetKey(rec.Target)].Status != "failed" {
+		t.Fatalf("in-place write missed: %+v", rows[targetKey(rec.Target)])
+	}
+}
+
+func BenchmarkFeedIdleRefresh(b *testing.B) {
+	// Representative idle library matching production scale: 36 sealed + 92 unsealed targets.
+	dir, err := os.MkdirTemp("", "ar-b-")
+	if err != nil {
+		b.Fatal(err)
+	}
+	b.Cleanup(func() { _ = os.RemoveAll(dir) })
+	store, err := OpenStore(dir)
+	if err != nil {
+		b.Fatal(err)
+	}
+	runtimeDir, err := os.MkdirTemp("", "ar-br-")
+	if err != nil {
+		b.Fatal(err)
+	}
+	b.Cleanup(func() { _ = os.RemoveAll(runtimeDir) })
+	var firstSealedID, firstDirID string
+	for i := 0; i < 36; i++ {
+		st, _ := feedSealFixture(b, store, listTarget("sealed-"+strings.Repeat("0", 3)+string(rune('a'+i/26))+string(rune('a'+i%26))))
+		if err := os.RemoveAll(filepath.Join(store.Root, "recordings", st.ID)); err != nil {
+			b.Fatal(err)
+		}
+		if i == 0 {
+			firstSealedID = st.ID
+		}
+	}
+	for i := 0; i < 92; i++ {
+		target := listTarget("dir-" + string(rune('a'+i/26)) + string(rune('a'+i%26)))
+		state, err := store.create(target)
+		if err != nil {
+			b.Fatal(err)
+		}
+		state.Status = "interrupted"
+		state.Suppressed = true
+		if err := store.save(state); err != nil {
+			b.Fatal(err)
+		}
+		if i == 0 {
+			firstDirID = state.ID
+		}
+	}
+	if _, err := links.Update(store.Root, firstSealedID, func(m *links.Manifest) error {
+		m.Links = append(m.Links, links.Link{
+			ID:          "child-1",
+			Kind:        links.KindRecording,
+			Ref:         links.Ref{Recording: firstDirID},
+			StartAnchor: &links.Anchor{ParentAt: &links.DeclaredAt{Segment: 1, At: "0"}, Precision: links.PrecisionDeclared},
+			Label:       "child-1",
+			Origin:      "user",
+			CreatedAt:   time.Date(2026, 9, 21, 10, 0, 0, 0, time.UTC),
+		})
+		return nil
+	}); err != nil {
+		b.Fatal(err)
+	}
+	s, err := newFeedService(store.Root, runtimeDir, feedDefaults(2*time.Second), nil)
+	if err != nil {
+		b.Fatal(err)
+	}
+	wall := time.Now().Add(10 * time.Second)
+	s.cache.wallNow = func() time.Time { return wall }
+	// Warm the cache on tick 1.
+	if err := s.refresh(context.Background()); err != nil {
+		b.Fatal(err)
+	}
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if err := s.refresh(context.Background()); err != nil {
+			b.Fatal(err)
 		}
 	}
 }

@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"strings"
 	"syscall"
+	"time"
 )
 
 type ProcessIdentity struct {
@@ -46,6 +47,13 @@ func lockFile(f *os.File) error       { return syscall.Flock(int(f.Fd()), syscal
 func unlockFile(f *os.File)           { _ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN) }
 func platformCheck() error            { return nil }
 func privateOwner(s os.FileInfo) bool { return s.Sys().(*syscall.Stat_t).Uid == uint32(os.Getuid()) }
+func fileCtime(s os.FileInfo) (time.Time, bool) {
+	st, ok := s.Sys().(*syscall.Stat_t)
+	if !ok {
+		return time.Time{}, false
+	}
+	return time.Unix(int64(st.Ctim.Sec), int64(st.Ctim.Nsec)), true
+}
 
 // peerSameUser proves a Unix-socket peer runs as the current user from the
 // kernel's credentials, independently of directory permissions.

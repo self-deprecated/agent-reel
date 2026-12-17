@@ -243,6 +243,8 @@ type feedService struct {
 	coverage     string
 	holderChecks string
 	rows         []feedRecording
+	rowsJSON     []byte
+	cache        *listCache
 	clients      map[*feedClient]struct{}
 	listener     net.Listener
 	closed       bool
@@ -282,7 +284,7 @@ func newFeedService(library, runtime string, limits feedLimits, now func() time.
 	if now == nil {
 		now = time.Now
 	}
-	return &feedService{library: root, socket: socket, snapshot: filepath.Join(runtime, feedSnapshotName), limits: limits, now: now, coverage: "complete", holderChecks: "complete", rows: []feedRecording{}, clients: map[*feedClient]struct{}{}}, nil
+	return &feedService{library: root, socket: socket, snapshot: filepath.Join(runtime, feedSnapshotName), limits: limits, now: now, coverage: "complete", holderChecks: "complete", rows: []feedRecording{}, cache: newListCache(), clients: map[*feedClient]struct{}{}}, nil
 }
 
 // observe is one bounded listing, retried a bounded number of times when a
@@ -292,7 +294,7 @@ func (s *feedService) observe(ctx context.Context) (listReport, error) {
 	var report listReport
 	var err error
 	for attempt := 0; attempt < s.limits.attempts; attempt++ {
-		report, err = listRecordings(withSealName(ctx, s.sealName), s.library, "", feedItemsMax, limits)
+		report, err = listRecordingsCached(withSealName(ctx, s.sealName), s.library, "", feedItemsMax, limits, s.cache)
 		if !errors.Is(err, errActivityListChanged) {
 			return report, err
 		}
@@ -329,14 +331,63 @@ func (s *feedService) snapshotLocked() feedSnapshot {
 	return feedSnapshot{Event: "snapshot", Sequence: s.sequence, Observation: s.observationLocked(), ObservedAt: s.observedAtLocked(), Coverage: s.coverage, HolderChecks: s.holderChecks, Recordings: rows}
 }
 
+type feedSnapshotHeader struct {
+	Event        string     `json:"event"`
+	Sequence     uint64     `json:"sequence"`
+	Observation  string     `json:"observation"`
+	ObservedAt   *time.Time `json:"observedAt"`
+	Coverage     string     `json:"coverage"`
+	HolderChecks string     `json:"holderChecks"`
+}
+
+func (s *feedService) encodeSnapshotLocked() ([]byte, error) {
+	if s.rowsJSON == nil {
+		raw, e := json.Marshal(s.rows)
+		if e != nil {
+			return nil, e
+		}
+		s.rowsJSON = raw
+	}
+	head, e := json.Marshal(feedSnapshotHeader{
+		Event:        "snapshot",
+		Sequence:     s.sequence,
+		Observation:  s.observationLocked(),
+		ObservedAt:   s.observedAtLocked(),
+		Coverage:     s.coverage,
+		HolderChecks: s.holderChecks,
+	})
+	if e != nil {
+		return nil, e
+	}
+	const key = `,"recordings":`
+	total := len(head) - 1 + len(key) + len(s.rowsJSON) + 2
+	if total > s.limits.messageMax {
+		return nil, fmt.Errorf("feed message limit")
+	}
+	msg := make([]byte, 0, total)
+	msg = append(msg, head[:len(head)-1]...)
+	msg = append(msg, key...)
+	msg = append(msg, s.rowsJSON...)
+	msg = append(msg, '}', '\n')
+	return msg, nil
+}
+
 // broadcast queues one line for every client. A client whose bounded queue
 // cannot take it is a slow consumer and is disconnected; it may reconnect for
 // a fresh complete snapshot. Nothing here blocks on a socket.
 func (s *feedService) broadcastLocked(v any) error {
+	if len(s.clients) == 0 {
+		if _, ok := v.(feedHeartbeat); ok {
+			return nil
+		}
+	}
 	msg, e := s.encode(v)
 	if e != nil {
 		return e
 	}
+	return s.broadcastRawLocked(msg)
+}
+func (s *feedService) broadcastRawLocked(msg []byte) error {
 	for c := range s.clients {
 		if !c.enqueue(msg, s.limits) {
 			delete(s.clients, c)
@@ -345,7 +396,15 @@ func (s *feedService) broadcastLocked(v any) error {
 	}
 	return nil
 }
+func (s *feedService) broadcastSnapshotLocked() error {
+	msg, e := s.encodeSnapshotLocked()
+	if e != nil {
+		return e
+	}
+	return s.broadcastRawLocked(msg)
+}
 func (s *feedService) rehealthLocked() {
+	s.rowsJSON = nil
 	for i := range s.rows {
 		s.rows[i].Health = feedHealth(s.rows[i].listRecording, s.fresh)
 	}
@@ -372,7 +431,7 @@ func (s *feedService) refresh(ctx context.Context) (err error) {
 		if s.fresh != wasFresh {
 			s.rehealthLocked()
 			s.sequence++
-			err = s.broadcastLocked(s.snapshotLocked())
+			err = s.broadcastSnapshotLocked()
 		} else {
 			err = s.broadcastLocked(feedHeartbeat{"heartbeat", s.sequence, s.observationLocked(), s.observedAtLocked()})
 		}
@@ -388,11 +447,12 @@ func (s *feedService) refresh(ctx context.Context) (err error) {
 	}
 	s.observedAt, s.fresh = now, true
 	if !wasFresh || coverage != s.coverage || report.HolderChecks != s.holderChecks {
-		s.rows, s.coverage, s.holderChecks = rows, coverage, report.HolderChecks
+		s.rows, s.rowsJSON, s.coverage, s.holderChecks = rows, nil, coverage, report.HolderChecks
 		s.sequence++
-		return errors.Join(s.broadcastLocked(s.snapshotLocked()), s.writeSnapshotLocked())
+		return errors.Join(s.broadcastSnapshotLocked(), s.writeSnapshotLocked())
 	}
 	changed := false
+	rowsDiffer := len(s.rows) != len(rows)
 	for i, j := 0, 0; i < len(s.rows) || j < len(rows); {
 		var previous, current *feedRecording
 		switch {
@@ -405,6 +465,8 @@ func (s *feedService) refresh(ctx context.Context) (err error) {
 		default:
 			if !sameFeedRecording(s.rows[i], rows[j]) {
 				previous, current = &s.rows[i], &rows[j]
+			} else if !rowsDiffer && (s.rows[i].Role != rows[j].Role || s.rows[i].Parent != rows[j].Parent || s.rows[i].Reason != rows[j].Reason) {
+				rowsDiffer = true
 			}
 			i++
 			j++
@@ -419,11 +481,15 @@ func (s *feedService) refresh(ctx context.Context) (err error) {
 			key = previous.Key
 		}
 		changed = true
+		rowsDiffer = true
 		s.sequence++
 		observedAt := now
 		err = errors.Join(err, s.broadcastLocked(feedChange{"change", s.sequence, "fresh", &observedAt, key, current, previous}))
 	}
 	s.rows = rows
+	if rowsDiffer {
+		s.rowsJSON = nil
+	}
 	if !changed {
 		err = s.broadcastLocked(feedHeartbeat{"heartbeat", s.sequence, "fresh", s.observedAtLocked()})
 	}
@@ -433,7 +499,7 @@ func (s *feedService) refresh(ctx context.Context) (err error) {
 // writeSnapshotLocked atomically replaces the private snapshot file with the
 // same complete line a connecting client receives first.
 func (s *feedService) writeSnapshotLocked() error {
-	msg, e := s.encode(s.snapshotLocked())
+	msg, e := s.encodeSnapshotLocked()
 	if e != nil {
 		return e
 	}
@@ -523,7 +589,7 @@ func (s *feedService) accept(ln net.Listener) {
 			continue
 		}
 		c := &feedClient{conn: conn, queue: make(chan []byte, s.limits.queueMessages), done: make(chan struct{})}
-		first, e := s.encode(s.snapshotLocked())
+		first, e := s.encodeSnapshotLocked()
 		if e != nil || !c.enqueue(first, s.limits) {
 			s.mu.Unlock()
 			feedRefuse(conn, "snapshot-unavailable")
@@ -586,7 +652,7 @@ func (s *feedService) shutdown() error {
 	s.fresh = false
 	s.rehealthLocked()
 	s.sequence++
-	err := errors.Join(s.broadcastLocked(s.snapshotLocked()), s.writeSnapshotLocked())
+	err := errors.Join(s.broadcastSnapshotLocked(), s.writeSnapshotLocked())
 	clients := make([]*feedClient, 0, len(s.clients))
 	for c := range s.clients {
 		clients = append(clients, c)
@@ -652,7 +718,7 @@ func feedCLI(args []string, out, errOut io.Writer) error {
 		defer cancel()
 		e = service.refresh(ctx)
 		service.mu.Lock()
-		msg, encodeErr := service.encode(service.snapshotLocked())
+		msg, encodeErr := service.encodeSnapshotLocked()
 		service.mu.Unlock()
 		if encodeErr != nil {
 			return errors.Join(e, encodeErr)

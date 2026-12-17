@@ -11,6 +11,7 @@ import (
 
 	"github.com/self-deprecated/agent-reel/internal/archive"
 	"github.com/self-deprecated/agent-reel/internal/links"
+	"github.com/self-deprecated/agent-reel/internal/seal"
 	"github.com/self-deprecated/agent-reel/internal/visualcapture"
 )
 
@@ -21,12 +22,14 @@ const libraryEventsMax = 4096
 const libraryListPageMax = 128
 
 type libraryGuard struct {
-	files       map[string]os.FileInfo
-	budget      *activityListBudget
-	sealName    string
-	locations   map[string]recordingLocation
-	rootEntries []os.DirEntry
-	sealRegexps sealNameCache
+	files               map[string]os.FileInfo
+	budget              *activityListBudget
+	sealName            string
+	locations           map[string]recordingLocation
+	rootEntries         []os.DirEntry
+	sealRegexps         sealNameCache
+	usedRootScan        bool
+	usedLaunchTemplates bool
 }
 
 func newLibraryGuard(ctx context.Context) *libraryGuard {
@@ -191,20 +194,39 @@ func libraryStateAny(root, id string, g *libraryGuard) (State, string, error) {
 			}
 		}
 	}
-	raw, e := locationSource(loc, "state.json", g)
-	if e != nil {
-		return State{}, "", e
+	var stateRaw, launchRaw []byte
+	if loc.Kind == "sealed" {
+		f, se := seal.Open(loc.Path)
+		if se != nil {
+			return State{}, "", se
+		}
+		var ok bool
+		stateRaw, ok = f.SourceFiles["state.json"]
+		if !ok {
+			_ = f.Close()
+			return State{}, "", os.ErrNotExist
+		}
+		launchRaw, ok = f.SourceFiles["launch.json"]
+		_ = f.Close()
+		if !ok {
+			return State{}, "", os.ErrNotExist
+		}
+	} else {
+		stateRaw, e = locationSource(loc, "state.json", g)
+		if e != nil {
+			return State{}, "", e
+		}
+		launchRaw, e = locationSource(loc, "launch.json", g)
+		if e != nil {
+			return State{}, "", e
+		}
 	}
 	var state State
-	if e = activityListJSON(raw, &state); e != nil {
-		return State{}, "", e
-	}
-	raw, e = locationSource(loc, "launch.json", g)
-	if e != nil {
+	if e = activityListJSON(stateRaw, &state); e != nil {
 		return State{}, "", e
 	}
 	var launch launchSpec
-	if e = activityListJSON(raw, &launch); e != nil {
+	if e = activityListJSON(launchRaw, &launch); e != nil {
 		return State{}, "", e
 	}
 	if state.ID != id || !state.Target.Equal(launch.Target) || !activityText(state.Target.Backend, 128) || !activityText(state.Target.Instance, 512) || len(state.Segments) > librarySegmentsMax || len(state.Events) > libraryEventsMax || (state.Storage != nil && len(state.Storage.Warnings) > storageWarningsMax) {

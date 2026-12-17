@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"time"
 
 	"github.com/self-deprecated/agent-reel/internal/activitystore"
@@ -26,15 +28,25 @@ type linkRecordData struct {
 
 // linkGrouping scans the library's manifests against its existing recordings.
 func linkGrouping(root string, templates ...string) (links.Grouping, error) {
-	ids, err := recordingIDs(root, templates...)
+	g, _, err := linkGroupingTracked(root, templates...)
+	return g, err
+}
+
+func linkGroupingTracked(root string, templates ...string) (links.Grouping, bool, error) {
+	if _, err := os.Lstat(filepath.Join(root, links.Dir)); errors.Is(err, os.ErrNotExist) {
+		return links.Grouping{ParentOf: map[string]string{}, LinkOf: map[string]string{}, Children: map[string][]string{}}, false, nil
+	}
+	guard := newLibraryGuard(withSealName(context.Background(), firstSealName(templates)))
+	names, _, _, err := libraryNames(root, guard, recScanMax)
 	if err != nil {
-		return links.Grouping{}, err
+		if os.IsNotExist(err) {
+			names = nil
+		} else {
+			return links.Grouping{}, false, err
+		}
 	}
-	set := make(map[string]bool, len(ids))
-	for _, id := range ids {
-		set[id] = true
-	}
-	return links.Scan(root, func(id string) bool { return set[id] })
+	grouping, err := links.Scan(root, func(id string) bool { return names[id] })
+	return grouping, guard.usedLaunchTemplates, err
 }
 
 // ResolveLinks reads the parent's links manifest and joins every entry with
