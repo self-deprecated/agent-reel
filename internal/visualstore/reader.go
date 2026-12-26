@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"slices"
 	"sort"
 	"sync"
 
@@ -32,9 +33,12 @@ type Reader struct {
 	blockMu     sync.Mutex
 	cachedBlock storedViewBlock
 	cachedViews []viewblock.View
+	// verified holds rows Screen has already checked. Only OpenSealed sets it:
+	// a live store has none, and reads every row again.
+	verified *verifiedRows
 
 	// onRowRead is a test-only probe, nil in production: it is called once for
-	// every row payload Screen reads from the database.
+	// every row Screen reads from its content store, not for a verified one.
 	onRowRead func(id int64)
 }
 
@@ -464,7 +468,10 @@ func (r *Reader) Views(ctx context.Context, sel Selection, segment int, fromSeq 
 
 // Screen rebuilds one screen from its rows. Every row's hash and the screen's
 // own hash are verified on read, so a damaged or substituted payload is an
-// error rather than a plausible-looking screen. The cursor is deliberately not
+// error rather than a plausible-looking screen. A sealed reader checks a row
+// when it enters the bounded cache of verified rows, and again after it was
+// evicted; the screen's hash is checked on every call. The cells belong to the
+// caller: they are never shared with that cache. The cursor is deliberately not
 // part of the result: a Screen is shared between views, and the cursor belongs
 // to the ViewRecord that referenced it.
 func (r *Reader) Screen(ctx context.Context, sel Selection, screenID int64) (castexport.Screen, error) {
@@ -497,6 +504,13 @@ func (r *Reader) Screen(ctx context.Context, sel Selection, screenID int64) (cas
 				screen.Cells[i], hashes[i] = cells, byID[id]
 				continue
 			}
+			// A verified row of another width is read again below, for its error.
+			if row, ok := r.verified.get(id); ok && len(row.cells) == screen.Cols {
+				cells := slices.Clone(row.cells)
+				decoded[id], byID[id] = cells, row.hash
+				screen.Cells[i], hashes[i] = cells, row.hash
+				continue
+			}
 			if r.onRowRead != nil {
 				r.onRowRead(id)
 			}
@@ -519,6 +533,7 @@ func (r *Reader) Screen(ctx context.Context, sel Selection, screenID int64) (cas
 			if err != nil {
 				return fmt.Errorf("visual store screen %d row %d (id %d): %w", screenID, i, id, err)
 			}
+			r.verified.put(id, cells, hash)
 			decoded[id], byID[id] = cells, hash
 			screen.Cells[i], hashes[i] = cells, hash
 		}

@@ -372,3 +372,53 @@ func TestFoldingAgreesWithSQLite(t *testing.T) {
 		t.Fatal("checked", checked)
 	}
 }
+
+// Views are read in larger pages than the steps that fetch their rows. Across
+// both kinds of boundary every row keeps the first appearance, first span and
+// count that following the views one by one gives.
+func TestWalkAcrossPages(t *testing.T) {
+	const views = 2*visualstore.MaxPage + viewPage + 7
+	f := newFixture(t, 16, 3)
+	type seen struct{ first, end, count int64 }
+	want := map[string]*seen{}
+	shown := map[string]bool{}
+	for i := 0; i < views; i++ {
+		// Rows change at 511/512 and 4095/4096 too: periods 1, 3 and 512.
+		lines := []string{fmt.Sprintf("tick %d", i%700), fmt.Sprintf("slow %d", i/3), fmt.Sprintf("page %d", (i+1)/viewPage)}
+		f.view(float64(i), screen(16, 3, lines...))
+		now := map[string]bool{}
+		for _, l := range lines {
+			now[l] = true
+			if want[l] == nil {
+				want[l] = &seen{first: int64(i), end: -1}
+			}
+			if !shown[l] {
+				want[l].count++
+			}
+		}
+		for l := range shown {
+			if !now[l] && want[l].end < 0 {
+				want[l].end = int64(i)
+			}
+		}
+		shown = now
+	}
+	f.complete(views)
+	ix, stats := f.build("pages")
+	if stats.Meta.Views != views || stats.Meta.Rows != int64(len(want)) {
+		t.Fatalf("stats %+v, want %d views and %d rows", stats.Meta, views, len(want))
+	}
+	must(t, ix.Rows(context.Background(), KindScreen, func(r Row) error {
+		w := want[r.Text]
+		if w == nil {
+			t.Fatalf("unexpected row %+v", r)
+		}
+		if w.end < 0 {
+			w.end = views
+		}
+		if r.AtNs != int64(seconds(float64(w.first))) || r.ViewSeq != w.first+1 || r.SpanEndNs != int64(seconds(float64(w.end))) || r.Count != w.count {
+			t.Fatalf("row %+v, want %+v", r, w)
+		}
+		return nil
+	}))
+}
