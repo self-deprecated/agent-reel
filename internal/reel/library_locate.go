@@ -138,8 +138,11 @@ func libraryLocate(root, id string, g *libraryGuard) (recordingLocation, error) 
 	return loc, nil
 }
 
+// boundedLibraryEntries reads one directory of a library, at most recScanMax
+// entries unless limits names a smaller page bound: a lookup past the bound
+// fails, so it must hold every recording the library may have.
 func boundedLibraryEntries(path string, g *libraryGuard, limits ...int) ([]os.DirEntry, error) {
-	maxEntries := libraryEntriesMax
+	maxEntries := recScanMax
 	if len(limits) > 0 {
 		maxEntries = limits[0]
 	}

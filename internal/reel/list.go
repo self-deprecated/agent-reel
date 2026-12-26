@@ -51,6 +51,15 @@ type listRecording struct {
 	// when they could not be read). ls prints children under their parent.
 	Role   string `json:"role,omitempty"`
 	Parent string `json:"parent,omitempty"`
+	// sealed is what an observed sealed row was projected from, so the table
+	// need not open the file again. A listCache row never carries it.
+	sealed *listedSeal
+}
+
+// listedSeal is a sealed recording's state and the file it was read from.
+type listedSeal struct {
+	state State
+	file  fileStamp
 }
 
 func listRecoverHint(row listRecording) bool {
@@ -247,6 +256,11 @@ func listOne(ctx context.Context, root, key string, budget *activityListBudget, 
 	row.Storage = listStorage(s.Storage)
 	if loc.Kind == "sealed" {
 		row.Holder = "sealed"
+		if info := g.files[loc.Path]; info != nil {
+			if ct, ok := fileCtime(info); ok {
+				row.sealed = &listedSeal{s, fileStamp{path: loc.Path, info: info, ctime: ct}}
+			}
+		}
 		return row, loc, g.usedRootScan, nil
 	}
 	if s.Status == "stopped" {
@@ -376,6 +390,7 @@ func listRecordingsCached(ctx context.Context, library, after string, limit int,
 				if e != nil {
 					return report, e
 				}
+				row.sealed = nil
 				cache.storeRow(key, row, loc, usedRootScan, root, readStart)
 			}
 		} else {

@@ -211,6 +211,18 @@ func recordingSize(root, id string, templates ...string) int64 {
 	return total
 }
 
+// readListed is read for a listed row. The state the listing read is used while
+// the recording is still that same, unchanged sealed file.
+func (s *Store) readListed(item listRecording) (State, error) {
+	if l := item.sealed; l != nil {
+		loc, e := s.locate(item.ID)
+		if e == nil && loc.Kind == "sealed" && loc.Path == l.file.path && stampsMatch([]fileStamp{l.file}) {
+			return l.state, nil
+		}
+	}
+	return s.read(item.ID)
+}
+
 // formatList renders one listing page as a table.
 func formatList(out io.Writer, library string, r listReport, now time.Time, templates ...string) error {
 	if len(r.Items) == 0 {
@@ -229,7 +241,7 @@ func formatList(out io.Writer, library string, r listReport, now time.Time, temp
 		id, target, started, duration, size := "?", "?", "-", "-", "-"
 		if item.ID != "" {
 			id = row.prefix + shortID(item.ID)
-			if v, e := store.read(item.ID); e == nil {
+			if v, e := store.readListed(item); e == nil {
 				if at := recordingStarted(v); !at.IsZero() {
 					started = at.Local().Format("2006-01-02 15:04")
 				}
