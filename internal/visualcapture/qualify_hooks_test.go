@@ -368,35 +368,40 @@ func TestQualifyOnBatchNeverOnFailure(t *testing.T) {
 			t.Fatalf("%d samples after %d commits, want the header only", n, hook.commits.Load())
 		}
 	})
-	t.Run("backlog-latched", func(t *testing.T) {
-		rec := recordingDir(t)
-		limits := testLimits()
-		limits.FlushAge, limits.StallAge = 100*time.Millisecond, 150*time.Millisecond
-		cfg := config(rec, 1, limits)
-		var got sampler
-		cfg.Qualify = &QualifyHooks{LogicalFlush: limits.FlushAge, OnBatch: got.add}
-		release, blocked := make(chan struct{}), make(chan struct{})
-		hook := &hookedWriter{}
-		hook.commit = func(n int64, cutoff visualtime.Cutoff, real func(visualtime.Cutoff) error) error {
-			if n == 2 {
-				close(blocked)
-				<-release
-			}
-			return real(cutoff)
+	t.Run("backlog-latched", func(t *testing.T) { inBubble(t, testBacklogLatched) })
+}
+
+func testBacklogLatched(t *testing.T) {
+	rec := recordingDir(t)
+	limits := realLimits()
+	cfg := config(rec, 1, limits)
+	var got sampler
+	cfg.Qualify = &QualifyHooks{LogicalFlush: limits.FlushAge, OnBatch: got.add}
+	release, blocked := make(chan struct{}), make(chan struct{})
+	free := sync.OnceFunc(func() { close(release) })
+	defer free() // a failure below must not leave the commit blocked
+	hook := &hookedWriter{}
+	hook.commit = func(n int64, cutoff visualtime.Cutoff, real func(visualtime.Cutoff) error) error {
+		if n == 2 {
+			close(blocked)
+			<-release
 		}
-		s := startSession(t, cfg, fakes(newFakeTerminal(20, 4), hook))
-		s.write(castHeader(20, 4), castEvent("0.5", "o", "slow"), castEvent("2", "o", "flush"))
-		<-blocked
-		<-s.c.Failed()
-		close(release)
-		<-s.c.Done()
-		if storageStage(s.c.Err()) != "backlog" {
-			t.Fatalf("error %v", s.c.Err())
-		}
-		if n := len(got.all()); n != 1 {
-			t.Fatalf("%d samples, want the header only", n)
-		}
-	})
+		return real(cutoff)
+	}
+	s := startBubbleSession(t, cfg, fakes(newFakeTerminal(20, 4), hook))
+	s.write(castHeader(20, 4), castEvent("0.5", "o", "slow"), castEvent("2", "o", "flush"))
+	<-blocked
+	began := time.Now()
+	<-s.c.Failed()
+	expectStallAge(t, began)
+	free()
+	<-s.c.Done()
+	if storageStage(s.c.Err()) != "backlog" {
+		t.Fatalf("error %v", s.c.Err())
+	}
+	if n := len(got.all()); n != 1 {
+		t.Fatalf("%d samples, want the header only", n)
+	}
 }
 
 // TestQualifyOnBatchWithWallTicker: OnBatch alone keeps the wall ticker.

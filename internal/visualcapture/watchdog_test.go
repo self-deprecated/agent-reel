@@ -18,7 +18,6 @@ func watched() (c *Capture, looks *int) {
 }
 
 func TestWatchdogTimesAStallFromPendingWork(t *testing.T) {
-	stall := Defaults().StallAge
 	for _, tc := range []struct {
 		name  string
 		after time.Duration // before the work that stalls; a look comes every 750 ms
@@ -40,13 +39,35 @@ func TestWatchdogTimesAStallFromPendingWork(t *testing.T) {
 				tc.begin(c)
 				began := time.Now()
 				<-c.failed
-				if age := time.Since(began); age < stall || age > stall+stall/stallLooks {
-					t.Fatalf("stall declared after %s, want %s to a twentieth more", age, stall)
-				}
+				expectStallAge(t, began)
 				if storageStage(c.Err()) != "backlog" {
 					t.Fatalf("stall error %v", c.Err())
 				}
 			})
+		})
+	}
+}
+
+// A look that ran late does not bring the next ones closer: a stall is timed from
+// when the work was seen, here the end of a look held up for that long.
+func TestWatchdogLateLookDoesNotHurryAStall(t *testing.T) {
+	stall := Defaults().StallAge
+	for _, late := range []time.Duration{time.Millisecond, stall/stallLooks - time.Millisecond, stall, 10 * stall} {
+		synctest.Test(t, func(t *testing.T) {
+			c := &Capture{limits: Defaults(), done: make(chan struct{}), failed: make(chan struct{}), cancel: func() {}}
+			looks, seen := 0, time.Time{}
+			go c.watchdog(func() int {
+				if looks++; looks < 5 {
+					return 0
+				}
+				if looks == 5 {
+					time.Sleep(late)
+					seen = time.Now()
+				}
+				return 1
+			})
+			<-c.failed
+			expectStallAge(t, seen)
 		})
 	}
 }

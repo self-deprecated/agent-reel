@@ -151,6 +151,25 @@ func Follow(ctx context.Context, src transcript.Source, w io.Writer, s Settings,
 	}
 }
 
+// Open starts the cast that Render or Follow, given the writer it returns, then
+// goes on with. A recorder gives up on a capture that shows no output within
+// seconds, and reading a large source takes longer. The header has the time of
+// the import instead of the conversation's; a capture does not keep it, and the
+// footage is the same.
+func Open(w io.Writer, s Settings, title string) (io.Writer, error) {
+	if e := s.Validate(); e != nil {
+		return nil, e
+	}
+	c := newCastWriter(w)
+	if e := c.open(s.Size, title, time.Now()); e != nil {
+		return nil, e
+	}
+	if e := c.flush(); e != nil {
+		return nil, e
+	}
+	return c, nil
+}
+
 type engine struct {
 	s     Settings
 	lk    look
@@ -187,10 +206,9 @@ func newEngine(w io.Writer, s Settings, title string, first []transcript.Event) 
 	}
 	en.prev = en.start
 	en.cast = newCastWriter(w)
-	if e := en.cast.header(s.Size.Cols, s.Size.Rows, title, en.start); e != nil {
+	if e := en.cast.open(s.Size, title, en.start); e != nil {
 		return nil, e
 	}
-	en.cast.event(0, "o", "\x1b[?25l\x1b[2J")
 	en.emit(en.start, 0)
 	return en, nil
 }
@@ -404,12 +422,34 @@ func (en *engine) finish() error {
 
 // castWriter writes asciicast v3 with exact, nanosecond deltas.
 type castWriter struct {
-	w    *bufio.Writer
-	last time.Duration
-	err  error
+	w      *bufio.Writer
+	last   time.Duration
+	err    error
+	opened bool
 }
 
-func newCastWriter(w io.Writer) *castWriter { return &castWriter{w: bufio.NewWriterSize(w, 256<<10)} }
+// newCastWriter returns w itself if it is a cast writer already.
+func newCastWriter(w io.Writer) *castWriter {
+	if c, ok := w.(*castWriter); ok {
+		return c
+	}
+	return &castWriter{w: bufio.NewWriterSize(w, 256<<10)}
+}
+
+func (c *castWriter) Write(b []byte) (int, error) { return c.w.Write(b) }
+
+// open writes the header and clears the screen, once.
+func (c *castWriter) open(size Size, title string, start time.Time) error {
+	if c.opened {
+		return nil
+	}
+	c.opened = true
+	if e := c.header(size.Cols, size.Rows, title, start); e != nil {
+		return e
+	}
+	c.event(0, "o", "\x1b[?25l\x1b[2J")
+	return nil
+}
 
 func (c *castWriter) header(cols, rows int, title string, start time.Time) error {
 	h := struct {
