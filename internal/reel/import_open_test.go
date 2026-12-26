@@ -4,7 +4,9 @@ package reel
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -109,8 +111,12 @@ func TestImportOfABadLogIsInterrupted(t *testing.T) {
 		} else {
 			_, e = waitImport(store, v.ID)
 		}
-		if e == nil || !strings.Contains(e.Error(), "interrupted") {
-			t.Errorf("%s: error %v, want an interrupted import", c.name, e)
+		why := "line 3"
+		if c.log == "" {
+			why = "no events"
+		}
+		if e == nil || !strings.Contains(e.Error(), "interrupted") || !strings.Contains(e.Error(), why) {
+			t.Errorf("%s: error %v, want an interrupted import and its reason", c.name, e)
 		}
 		if v, e := store.read(v.ID); e != nil || v.Status != "interrupted" || v.Error == "" {
 			t.Errorf("%s: state %s %q (%v)", c.name, v.Status, v.Error, e)
@@ -150,5 +156,211 @@ func TestImportStoppedWhileItsLogIsRead(t *testing.T) {
 		} else if time.Now().After(deadline) {
 			t.Fatalf("state %s %q (%v), want stopped", v.Status, v.Error, e)
 		}
+	}
+}
+
+// within fails the test if f has not returned after a generous time.
+func within(t *testing.T, what string, f func() error) error {
+	t.Helper()
+	done := make(chan error, 1)
+	go func() { done <- f() }()
+	select {
+	case e := <-done:
+		return e
+	case <-time.After(40 * time.Second):
+		t.Fatalf("%s: still waiting", what)
+		return nil
+	}
+}
+
+// importWithin runs areel import, which must return.
+func importWithin(t *testing.T, args ...string) (r importResult, e error) {
+	t.Helper()
+	e = within(t, strings.Join(args, " "), func() error {
+		out, _, e := cliRun(t, append([]string{"import", "--json"}, args...)...)
+		if e == nil {
+			e = json.Unmarshal([]byte(out), &r)
+		}
+		return e
+	})
+	return r, e
+}
+
+func TestImportEveryFormat(t *testing.T) {
+	lib := importLibrary(t)
+	dir := t.TempDir()
+	db, _ := t3Fixture(t)
+	file := func(name, body string) string {
+		path := filepath.Join(dir, name)
+		if e := os.WriteFile(path, []byte(body), 0600); e != nil {
+			t.Fatal(e)
+		}
+		return path
+	}
+	for format, path := range map[transcript.Format]string{
+		transcript.FormatT3:         db,
+		transcript.FormatClaudeCode: file("claude.jsonl", importLog),
+		transcript.FormatCodex: file("codex.jsonl", `{"timestamp":"2026-01-01T10:00:00Z","type":"session_meta","payload":{"id":"th","cwd":"/w","cli_version":"0.160.0"}}
+{"timestamp":"2026-01-01T10:00:01Z","type":"event_msg","payload":{"type":"item_completed","thread_id":"th","turn_id":"t","item":{"type":"UserMessage","id":"u","content":[{"type":"text","text":"Fix it"}]}}}
+`),
+		transcript.FormatPi: file("pi.jsonl", `{"type":"session","version":3,"id":"s","timestamp":"2026-01-01T10:00:00Z","cwd":"/w"}
+{"type":"message","id":"e","timestamp":"2026-01-01T10:00:01Z","message":{"role":"user","content":[{"type":"text","text":"Fix it"}]}}
+`),
+		transcript.FormatAsciicast: file("demo.cast", `{"version":3,"term":{"cols":80,"rows":24}}
+[0.1,"o","hello"]
+`),
+	} {
+		for _, follow := range []bool{false, true} {
+			args := []string{path, "--library", lib}
+			want := "stopped"
+			if follow {
+				args, want = append(args, "--follow"), "recording"
+			}
+			r, e := importWithin(t, args...)
+			if e != nil || r.Format != format || r.Live != follow || r.Status != want {
+				t.Errorf("%s, follow %v: %+v %v", format, follow, r, e)
+				continue
+			}
+			if follow {
+				if _, errOut, e := cliRun(t, "stop", r.Recording, "--library", lib); e != nil {
+					t.Errorf("%s: stop: %v %s", format, e, errOut)
+				}
+			}
+		}
+	}
+}
+
+// A live import may start before there is anything to show; a cast that breaks
+// off fails.
+func TestImportOfSourcesWithoutEvents(t *testing.T) {
+	lib := importLibrary(t)
+	dir := t.TempDir()
+	log, cast := filepath.Join(dir, "empty.jsonl"), filepath.Join(dir, "cut.cast")
+	_ = os.WriteFile(log, nil, 0600)
+	_ = os.WriteFile(cast, []byte(`{"version":3,"term":{"cols":80,"rows":24}}`+"\n"+`[0.1,"o","hel`), 0600)
+	path, _ := t3Fixture(t)
+	db, e := sql.Open("sqlite", "file:"+path)
+	if e != nil {
+		t.Fatal(e)
+	}
+	if _, e = db.Exec("delete from orchestration_events"); e != nil {
+		t.Fatal(e)
+	}
+	db.Close()
+	for _, args := range [][]string{{log, "--format", "claude-code"}, {path}} {
+		r, e := importWithin(t, append(args, "--library", lib, "--follow")...)
+		if e != nil || r.Status != "recording" {
+			t.Errorf("%v live: %+v %v", args, r, e)
+		} else if _, errOut, e := cliRun(t, "stop", r.Recording, "--library", lib); e != nil {
+			t.Errorf("stop: %v %s", e, errOut)
+		}
+		if _, e := importWithin(t, append(args, "--library", lib)...); e == nil || !strings.Contains(e.Error(), "no events") {
+			t.Errorf("%v: %v", args, e)
+		}
+	}
+	for _, args := range [][]string{{cast, "--library", lib}, {cast, "--library", lib, "--follow"}} {
+		if r, e := importWithin(t, args...); e == nil {
+			t.Errorf("%v: %+v, want an error", args, r)
+		}
+	}
+	store, e := OpenStore(lib)
+	if e != nil {
+		t.Fatal(e)
+	}
+	left, _ := os.ReadDir(filepath.Join(lib, "recordings"))
+	for _, d := range left { // the holders of interrupted imports wait for a stop
+		_, _ = store.ControlBound(d.Name(), "stop")
+	}
+}
+
+// Whatever ends an import before its log is read must end the wait for it.
+func TestImportWaitEnds(t *testing.T) {
+	defer func(d time.Duration) { importSilence = d }(importSilence)
+	importSilence = 2 * time.Second
+	store, e := OpenStore(importLibrary(t))
+	if e != nil {
+		t.Fatal(e)
+	}
+	kill := func(p ProcessIdentity) {
+		if p.PID < 2 || !owned(p) {
+			t.Fatalf("not our process: %+v", p)
+		}
+		_ = syscall.Kill(p.PID, syscall.SIGKILL)
+	}
+	for _, c := range []struct {
+		name, want string // want "" = no error
+		end        func(v State, dir string, log *os.File)
+	}{
+		{"renderer dies", "interrupted", func(v State, dir string, log *os.File) {
+			var p ProcessIdentity
+			if e := readJSON(filepath.Join(dir, "segment-0001", "watcher.json"), &p); e != nil {
+				t.Fatal(e)
+			}
+			kill(p)
+		}},
+		{"holder dies", "interrupted", func(v State, dir string, log *os.File) { kill(v.Holder) }},
+		{"recording is removed", "no answer", func(v State, dir string, log *os.File) {
+			t.Cleanup(func() { _ = syscall.Kill(v.Holder.PID, syscall.SIGKILL) })
+			if e := os.RemoveAll(dir); e != nil {
+				t.Fatal(e)
+			}
+		}},
+		{"mark cannot be written", "interrupted", func(v State, dir string, log *os.File) {
+			segment := filepath.Join(dir, "segment-0001")
+			t.Cleanup(func() { _ = os.Chmod(segment, 0700) })
+			if e := os.Chmod(segment, 0500); e != nil {
+				t.Fatal(e)
+			}
+			log.Close()
+		}},
+		{"paused", "", func(v State, dir string, log *os.File) {
+			go func() { _, _ = call(dir, "pause") }()
+			time.Sleep(300 * time.Millisecond)
+			log.Close()
+		}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			v, log := pipedImport(t, store, strings.ReplaceAll(c.name, " ", "-"), true)
+			dir, _ := store.dir(v.ID)
+			if v, e = store.read(v.ID); e != nil {
+				t.Fatal(e)
+			}
+			c.end(v, dir, log)
+			e := within(t, c.name, func() error { return waitImportMark(store, v.ID, importRead) })
+			if got := fmt.Sprint(e); c.want == "" && e != nil || !strings.Contains(got, c.want) {
+				t.Errorf("%v, want %q", e, c.want)
+			}
+		})
+	}
+}
+
+// A source that never ends, such as a pipe, is given up on.
+func TestImportRenderGivesUpOnASourceThatNeverEnds(t *testing.T) {
+	defer func(d time.Duration) { importReadLimit = d }(importReadLimit)
+	importReadLimit = 200 * time.Millisecond
+	dir := t.TempDir()
+	if e := os.Chmod(dir, 0700); e != nil {
+		t.Fatal(e)
+	}
+	log, capture := filepath.Join(dir, "log"), filepath.Join(dir, "capture.fifo")
+	for _, p := range []string{log, capture} {
+		if e := syscall.Mkfifo(p, 0600); e != nil {
+			t.Fatal(e)
+		}
+	}
+	out, e := os.OpenFile(capture, os.O_RDWR, 0)
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer out.Close()
+	style, _ := transcriptcast.Default("claude-code")
+	address, _ := json.Marshal(importSpec{Source: log, Format: transcript.FormatClaudeCode, Follow: true, Style: style, Cols: style.Size.Cols, Rows: style.Size.Rows})
+	if e := writeJSON(filepath.Join(dir, "watch.json"), watchSpec{"", Target{Backend: importBackendName, Address: string(address)}}); e != nil {
+		t.Fatal(e)
+	}
+	e = within(t, "render", func() error { return ImportRender(dir) })
+	var left importReason
+	if e == nil || !strings.Contains(e.Error(), "not read within") || readJSON(filepath.Join(dir, importFailure), &left) != nil || left.Error != e.Error() {
+		t.Errorf("error %v, left %q", e, left.Error)
 	}
 }

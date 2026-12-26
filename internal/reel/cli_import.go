@@ -249,7 +249,7 @@ func importCLI(args []string, out, errOut io.Writer) error {
 	if v.Status != "recording" {
 		return fmt.Errorf("import %s did not start: %s %s", shortID(v.ID), v.Status, v.Error)
 	}
-	if *follow {
+	if *follow && fm != transcript.FormatAsciicast { // a cast shows output as it is read
 		if e = waitImportMark(store, v.ID, importRead); e != nil {
 			return e
 		}
@@ -286,27 +286,58 @@ type importResult struct {
 // badly.
 func importFailed(store *Store, id string) (State, error) {
 	v, e := store.read(id)
-	if e == nil && (v.Status == "interrupted" || v.Status == "failed") {
-		return v, fmt.Errorf("import %s %s: %s", shortID(id), v.Status, v.Error)
+	if e != nil {
+		return v, nil
 	}
-	return v, nil
+	return v, importError(store, v)
 }
 
+// importError is a badly ended capture's error, with the renderer's own reason
+// if it left one.
+func importError(store *Store, v State) error {
+	if v.Status != "interrupted" && v.Status != "failed" {
+		return nil
+	}
+	reason := v.Error
+	if dir, e := store.dir(v.ID); e == nil {
+		var left importReason
+		if readJSON(filepath.Join(dir, "segment-0001", importFailure), &left) == nil {
+			reason = left.Error
+		}
+	}
+	return fmt.Errorf("import %s %s: %s", shortID(v.ID), v.Status, reason)
+}
+
+// importSilence is how long a wait goes on without an answer from the holder.
+var importSilence = time.Minute
+
 // waitImportMark waits for the renderer to write a mark into its segment, or for
-// someone else to stop the recording.
+// someone else to stop the recording. The state on disk cannot show that the
+// holder died, so the holder is asked as well.
 func waitImportMark(store *Store, id, name string) error {
 	dir, e := store.dir(id)
 	if e != nil {
 		return e
 	}
-	for {
+	answered := time.Now()
+	for asked := answered; ; time.Sleep(100 * time.Millisecond) {
 		if _, e := os.Stat(filepath.Join(dir, "segment-0001", name)); e == nil {
 			return nil
 		}
-		if v, e := importFailed(store, id); e != nil || v.Status == "stopped" {
+		v, e := importFailed(store, id)
+		if e == nil && time.Since(asked) >= time.Second {
+			var silent error
+			v, silent = store.ControlBound(id, "status")
+			e, asked = importError(store, v), time.Now()
+			if silent == nil {
+				answered = asked
+			} else if e == nil && time.Since(answered) > importSilence {
+				return fmt.Errorf("import %s: no answer from its recorder: %w", shortID(id), silent)
+			}
+		}
+		if e != nil || v.Status == "stopped" || v.Status == "paused" {
 			return e
 		}
-		time.Sleep(100 * time.Millisecond)
 	}
 }
 

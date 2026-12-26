@@ -28,6 +28,18 @@ const importDrained = "import-drained.json"
 // first time, so that a source that cannot be read fails areel import.
 const importRead = "import-read.json"
 
+// importFailure is written there with the reason a renderer failed for, which
+// its exit status does not tell.
+const importFailure = "import-failure.json"
+
+type importReason struct {
+	Error string `json:"error"`
+}
+
+// importReadLimit bounds opening a source and reading it for the first time.
+// Even a very large log takes seconds; a pipe that nobody closes never ends.
+var importReadLimit = 5 * time.Minute
+
 // firstRead calls done after the first Read that succeeds.
 type firstRead struct {
 	transcript.Source
@@ -139,6 +151,14 @@ func ImportFeed(dir string) error {
 // cast when told to stop (Ctrl-C). Following, it keeps rendering new events
 // until then.
 func ImportRender(dir string) error {
+	e := importRender(dir)
+	if e != nil {
+		_ = writeJSON(filepath.Join(dir, importFailure), importReason{e.Error()})
+	}
+	return e
+}
+
+func importRender(dir string) error {
 	var w watchSpec
 	if e := readJSON(filepath.Join(dir, "watch.json"), &w); e != nil {
 		return e
@@ -161,12 +181,13 @@ func ImportRender(dir string) error {
 		return e
 	}
 	defer fifo.Close()
-	mark := func(name string) func() {
-		return func() {
-			_ = writeJSON(filepath.Join(dir, name), map[string]string{"at": time.Now().UTC().Format(time.RFC3339Nano)})
+	// Someone waits for a mark: without it, end the capture.
+	mark := func(name string) {
+		if writeJSON(filepath.Join(dir, name), map[string]string{"at": time.Now().UTC().Format(time.RFC3339Nano)}) != nil {
+			stop()
 		}
 	}
-	drained := mark(importDrained)
+	drained := func() { mark(importDrained) }
 	if is.Format == transcript.FormatAsciicast {
 		src, e := os.Open(is.Source)
 		if e != nil {
@@ -179,15 +200,26 @@ func ImportRender(dir string) error {
 	if e != nil {
 		return e
 	}
-	src, e := transcript.Open(is.Source, transcript.Options{Format: is.Format, Thread: is.Thread})
-	if e != nil {
-		return e
-	}
-	defer src.Close()
-	if is.Follow {
-		e = transcriptcast.Follow(ctx, &firstRead{src, mark(importRead)}, cast, is.Style, is.Title, time.Second)
-	} else {
-		e = transcriptcast.Render(ctx, src, cast, is.Style, is.Title, drained)
+	limit := time.NewTimer(importReadLimit)
+	defer limit.Stop()
+	done := make(chan error, 1)
+	go func() {
+		src, e := transcript.Open(is.Source, transcript.Options{Format: is.Format, Thread: is.Thread})
+		if e != nil {
+			done <- e
+			return
+		}
+		defer src.Close()
+		if is.Follow {
+			done <- transcriptcast.Follow(ctx, &firstRead{src, func() { limit.Stop(); mark(importRead) }}, cast, is.Style, is.Title, time.Second)
+		} else {
+			done <- transcriptcast.Render(ctx, &firstRead{src, func() { limit.Stop() }}, cast, is.Style, is.Title, drained)
+		}
+	}()
+	select {
+	case e = <-done:
+	case <-limit.C:
+		return fmt.Errorf("%s: not read within %s", is.Source, importReadLimit)
 	}
 	if errors.Is(e, syscall.EPIPE) {
 		return fmt.Errorf("capture stopped reading: %w", e)
