@@ -4,8 +4,11 @@ package reel
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -62,7 +65,7 @@ func TestImportOfALogThatIsSlowToRead(t *testing.T) {
 	once, onceLog := pipedImport(t, store, "once", false)
 	live, liveLog := pipedImport(t, store, "live", true)
 	time.Sleep(4500 * time.Millisecond)
-	if _, e := os.Stat(filepath.Join(lib, live.ID, "segment-0001", importRead)); e == nil {
+	if _, e := os.Stat(filepath.Join(lib, "recordings", live.ID, "segment-0001", importRead)); e == nil {
 		t.Fatal("a live import counts as read before it is")
 	}
 	for _, f := range []*os.File{onceLog, liveLog} {
@@ -74,8 +77,8 @@ func TestImportOfALogThatIsSlowToRead(t *testing.T) {
 	if v, e := waitImport(store, once.ID); e != nil || v.Status != "stopped" {
 		t.Fatalf("one-shot import: %s %v", v.Status, e)
 	}
-	if e := waitImportMark(store, live.ID, importRead); e != nil {
-		t.Fatalf("live import: %v", e)
+	if v, e := waitImportMark(store, live.ID, importRead); e != nil || v.Status != "recording" {
+		t.Fatalf("live import: %s %v", v.Status, e)
 	}
 	if v, e := store.ControlBound(live.ID, "stop"); e != nil && !strings.Contains(e.Error(), "pending") {
 		t.Fatalf("stop: %s %v", v.Status, e)
@@ -107,7 +110,7 @@ func TestImportOfABadLogIsInterrupted(t *testing.T) {
 		}
 		log.Close()
 		if c.follow {
-			e = waitImportMark(store, v.ID, importRead)
+			_, e = waitImportMark(store, v.ID, importRead)
 		} else {
 			_, e = waitImport(store, v.ID)
 		}
@@ -124,38 +127,147 @@ func TestImportOfABadLogIsInterrupted(t *testing.T) {
 	}
 }
 
-// Stopping an import while its log is read ends the wait for it.
-func TestImportStoppedWhileItsLogIsRead(t *testing.T) {
+// pipedLog is a log that areel import reads whole for its own check, while the
+// renderer finds it open but unfinished until the test closes it.
+func pipedLog(t *testing.T, lib string) (string, func() *os.File) {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "log")
+	if e := syscall.Mkfifo(path, 0600); e != nil {
+		t.Fatal(e)
+	}
+	go func() { _ = os.WriteFile(path, []byte(importLog), 0600) }()
+	return path, func() *os.File {
+		for ; ; time.Sleep(10 * time.Millisecond) {
+			if d, _ := os.ReadDir(filepath.Join(lib, "recordings")); len(d) > 0 {
+				break // the check is over
+			}
+		}
+		log, e := os.OpenFile(path, os.O_RDWR, 0)
+		if e != nil {
+			t.Error(e)
+		}
+		return log
+	}
+}
+
+// An import that is stopped or paused while its log is read never was live, and
+// the command says so. Closing the log then ends the read, but must not count.
+func TestImportStoppedOrPausedWhileItsLogIsRead(t *testing.T) {
+	for command, want := range map[string]string{"stop": "was stopped", "pause": "was paused"} {
+		t.Run(command, func(t *testing.T) {
+			lib := importLibrary(t)
+			store, e := OpenStore(lib)
+			if e != nil {
+				t.Fatal(e)
+			}
+			path, rest := pipedLog(t, lib)
+			ended := make(chan State, 1)
+			go func() {
+				log := rest()
+				defer log.Close()
+				d, _ := os.ReadDir(filepath.Join(lib, "recordings"))
+				dir := filepath.Join(lib, "recordings", d[0].Name())
+				for v, _ := store.read(d[0].Name()); v.Status != "recording"; v, _ = store.read(d[0].Name()) {
+					time.Sleep(10 * time.Millisecond)
+				}
+				time.AfterFunc(300*time.Millisecond, func() { log.Close() })
+				_, _ = call(dir, command)
+				if _, e := os.Stat(filepath.Join(dir, "segment-0001", importRead)); e == nil {
+					t.Error("marked as read after the " + command)
+				}
+				v, _ := store.read(d[0].Name())
+				ended <- v
+			}()
+			r, e := importWithin(t, path, "--format", "claude-code", "--library", lib, "--follow")
+			if e == nil || !strings.Contains(e.Error(), want) {
+				t.Errorf("%+v %v, want an error with %q", r, e, want)
+			}
+			v := <-ended
+			if v.Status != want[len("was "):] {
+				t.Errorf("state %s %q", v.Status, v.Error)
+			}
+			_, _ = store.ControlBound(v.ID, "stop")
+		})
+	}
+}
+
+// Once the state says stopped or paused, a wait must not need the mark.
+func TestImportWaitSeesStoppedAndPaused(t *testing.T) {
 	store, e := OpenStore(importLibrary(t))
 	if e != nil {
 		t.Fatal(e)
 	}
-	v, log := pipedImport(t, store, "live", true)
-	read := make(chan error, 1)
-	go func() { read <- waitImportMark(store, v.ID, importRead) }()
-	stopped := make(chan error, 1)
-	go func() {
-		_, e := store.ControlBound(v.ID, "stop")
-		stopped <- e
-	}()
-	time.Sleep(500 * time.Millisecond)
-	log.Close()
-	for what, c := range map[string]chan error{"stop": stopped, "wait": read} {
-		select {
-		case e := <-c:
-			if e != nil && !strings.Contains(e.Error(), "pending") {
-				t.Errorf("%s: %v", what, e)
+	for _, status := range []string{"stopped", "paused"} {
+		v, log := pipedImport(t, store, status, true)
+		dir, _ := store.dir(v.ID)
+		time.AfterFunc(300*time.Millisecond, func() { log.Close() })
+		if v, e := call(dir, map[string]string{"stopped": "stop", "paused": "pause"}[status]); e != nil || v.Status != status {
+			t.Fatalf("%s: %s %v", status, v.Status, e)
+		}
+		e := within(t, status, func() error {
+			got, e := waitImportMark(store, v.ID, importRead)
+			if e == nil && got.Status != status {
+				e = fmt.Errorf("state %s", got.Status)
 			}
-		case <-time.After(30 * time.Second):
-			t.Fatalf("%s: did not return", what)
+			return e
+		})
+		if (e != nil) != (status == "paused") {
+			t.Errorf("%s: %v", status, e)
 		}
 	}
-	for deadline := time.Now().Add(20 * time.Second); ; time.Sleep(50 * time.Millisecond) {
-		if v, e := store.read(v.ID); e == nil && v.Status == "stopped" {
-			break
-		} else if time.Now().After(deadline) {
-			t.Fatalf("state %s %q (%v), want stopped", v.Status, v.Error, e)
+}
+
+// A one-shot import that is paused is not sealed, which must not take the whole
+// time allowed for sealing to notice.
+func TestImportPausedOneShotFails(t *testing.T) {
+	store, e := OpenStore(importLibrary(t))
+	if e != nil {
+		t.Fatal(e)
+	}
+	v, log := pipedImport(t, store, "once", false)
+	dir, _ := store.dir(v.ID)
+	if _, e := log.WriteString(importLog); e != nil {
+		t.Fatal(e)
+	}
+	time.AfterFunc(300*time.Millisecond, func() { log.Close() })
+	if v, e := call(dir, "pause"); e != nil || v.Status != "paused" {
+		t.Fatalf("pause: %s %v", v.Status, e)
+	}
+	wait := func() error { _, e := waitImport(store, v.ID); return e }
+	if e := within(t, "paused", wait); e == nil || !strings.Contains(e.Error(), "was paused") {
+		t.Errorf("paused: %v", e)
+	}
+	if _, e := store.ControlBound(v.ID, "stop"); e != nil {
+		t.Fatal(e)
+	}
+	if e := within(t, "stopped after a pause", wait); e == nil || !strings.Contains(e.Error(), "was not sealed") {
+		t.Errorf("stopped after a pause: %v", e)
+	}
+}
+
+// One source has one recording at a time. An import that finds another kind of
+// import of its source running is not that import.
+func TestImportOfASourceThatIsImportedAlready(t *testing.T) {
+	lib := importLibrary(t)
+	store, e := OpenStore(lib)
+	if e != nil {
+		t.Fatal(e)
+	}
+	for _, running := range []bool{false, true} {
+		path := filepath.Join(t.TempDir(), "log.jsonl")
+		if e := os.WriteFile(path, []byte(importLog), 0600); e != nil {
+			t.Fatal(e)
 		}
+		key := sha256.Sum256([]byte(path + "\x00"))
+		_, log := pipedImport(t, store, hex.EncodeToString(key[:12]), running)
+		args := []string{path, "--library", lib}
+		if !running {
+			args = append(args, "--follow")
+		}
+		if r, e := importWithin(t, args...); e == nil || !strings.Contains(e.Error(), "running already") {
+			t.Errorf("live one running %v: %+v %v", running, r, e)
+		}
+		log.Close()
 	}
 }
 
@@ -288,7 +400,7 @@ func TestImportWaitEnds(t *testing.T) {
 		_ = syscall.Kill(p.PID, syscall.SIGKILL)
 	}
 	for _, c := range []struct {
-		name, want string // want "" = no error
+		name, want string
 		end        func(v State, dir string, log *os.File)
 	}{
 		{"renderer dies", "interrupted", func(v State, dir string, log *os.File) {
@@ -313,11 +425,6 @@ func TestImportWaitEnds(t *testing.T) {
 			}
 			log.Close()
 		}},
-		{"paused", "", func(v State, dir string, log *os.File) {
-			go func() { _, _ = call(dir, "pause") }()
-			time.Sleep(300 * time.Millisecond)
-			log.Close()
-		}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			v, log := pipedImport(t, store, strings.ReplaceAll(c.name, " ", "-"), true)
@@ -326,41 +433,82 @@ func TestImportWaitEnds(t *testing.T) {
 				t.Fatal(e)
 			}
 			c.end(v, dir, log)
-			e := within(t, c.name, func() error { return waitImportMark(store, v.ID, importRead) })
-			if got := fmt.Sprint(e); c.want == "" && e != nil || !strings.Contains(got, c.want) {
+			e := within(t, c.name, func() error { _, e := waitImportMark(store, v.ID, importRead); return e })
+			if e == nil || !strings.Contains(e.Error(), c.want) {
 				t.Errorf("%v, want %q", e, c.want)
 			}
 		})
 	}
 }
 
-// A source that never ends, such as a pipe, is given up on.
-func TestImportRenderGivesUpOnASourceThatNeverEnds(t *testing.T) {
-	defer func(d time.Duration) { importReadLimit = d }(importReadLimit)
-	importReadLimit = 200 * time.Millisecond
-	dir := t.TempDir()
+// renderDir is what ImportRender needs: a segment directory with its capture
+// pipe, and a piped log.
+func renderDir(t *testing.T) (dir string, capture, log *os.File) {
+	t.Helper()
+	dir = t.TempDir()
 	if e := os.Chmod(dir, 0700); e != nil {
 		t.Fatal(e)
 	}
-	log, capture := filepath.Join(dir, "log"), filepath.Join(dir, "capture.fifo")
-	for _, p := range []string{log, capture} {
-		if e := syscall.Mkfifo(p, 0600); e != nil {
+	open := func(name string) *os.File {
+		path := filepath.Join(dir, name)
+		if e := syscall.Mkfifo(path, 0600); e != nil {
 			t.Fatal(e)
 		}
+		f, e := os.OpenFile(path, os.O_RDWR, 0)
+		if e != nil {
+			t.Fatal(e)
+		}
+		t.Cleanup(func() { f.Close() })
+		return f
 	}
-	out, e := os.OpenFile(capture, os.O_RDWR, 0)
-	if e != nil {
-		t.Fatal(e)
-	}
-	defer out.Close()
+	capture, log = open("capture.fifo"), open("log")
 	style, _ := transcriptcast.Default("claude-code")
-	address, _ := json.Marshal(importSpec{Source: log, Format: transcript.FormatClaudeCode, Follow: true, Style: style, Cols: style.Size.Cols, Rows: style.Size.Rows})
+	address, _ := json.Marshal(importSpec{Source: log.Name(), Format: transcript.FormatClaudeCode, Follow: true, Style: style, Cols: style.Size.Cols, Rows: style.Size.Rows})
 	if e := writeJSON(filepath.Join(dir, "watch.json"), watchSpec{"", Target{Backend: importBackendName, Address: string(address)}}); e != nil {
 		t.Fatal(e)
 	}
-	e = within(t, "render", func() error { return ImportRender(dir) })
+	return dir, capture, log
+}
+
+// A source that never ends, such as a pipe, is given up on. If it ends after
+// all, that comes too late to count as read.
+func TestImportRenderGivesUpOnASourceThatNeverEnds(t *testing.T) {
+	defer func(d time.Duration) { importReadLimit = d }(importReadLimit)
+	importReadLimit = 200 * time.Millisecond
+	dir, _, log := renderDir(t)
+	e := within(t, "render", func() error { return ImportRender(dir) })
 	var left importReason
 	if e == nil || !strings.Contains(e.Error(), "not read within") || readJSON(filepath.Join(dir, importFailure), &left) != nil || left.Error != e.Error() {
 		t.Errorf("error %v, left %q", e, left.Error)
+	}
+	log.Close()
+	time.Sleep(300 * time.Millisecond)
+	if _, e := os.Stat(filepath.Join(dir, importRead)); e == nil {
+		t.Error("marked as read after the limit")
+	}
+}
+
+// When the capture fails first, the renderer sees a broken pipe. That is not
+// the reason to show.
+func TestImportRenderLeavesNoReasonForABrokenPipe(t *testing.T) {
+	dir, capture, log := renderDir(t)
+	reader, e := os.OpenFile(capture.Name(), os.O_RDONLY, 0)
+	if e != nil {
+		t.Fatal(e)
+	}
+	rendered := make(chan error, 1)
+	go func() { rendered <- ImportRender(dir) }()
+	if _, e := reader.Read(make([]byte, 4096)); e != nil { // the header: the renderer has the pipe open
+		t.Fatal(e)
+	}
+	reader.Close()
+	capture.Close()
+	_, _ = log.WriteString(importLog)
+	log.Close()
+	if e := within(t, "render", func() error { return <-rendered }); !errors.Is(e, syscall.EPIPE) {
+		t.Fatalf("%v, want a broken pipe", e)
+	}
+	if _, e := os.Stat(filepath.Join(dir, importFailure)); e == nil {
+		t.Error("the broken pipe was left as the reason")
 	}
 }

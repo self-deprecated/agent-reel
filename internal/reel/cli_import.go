@@ -249,9 +249,17 @@ func importCLI(args []string, out, errOut io.Writer) error {
 	if v.Status != "recording" {
 		return fmt.Errorf("import %s did not start: %s %s", shortID(v.ID), v.Status, v.Error)
 	}
+	// The source may be importing already; only the same kind of import is this one.
+	if running, e := parseImportSpec(v.Target); e == nil && running.Follow != *follow {
+		kind := map[bool]string{true: "a live import", false: "a one-shot import"}[running.Follow]
+		return fmt.Errorf("%s of this source is running already: %s; end it with areel stop %s", kind, shortID(v.ID), shortID(v.ID))
+	}
 	if *follow && fm != transcript.FormatAsciicast { // a cast shows output as it is read
-		if e = waitImportMark(store, v.ID, importRead); e != nil {
+		if v, e = waitImportMark(store, v.ID, importRead); e != nil {
 			return e
+		}
+		if v.Status != "recording" {
+			return fmt.Errorf("import %s was stopped before it was live", shortID(v.ID))
 		}
 	}
 	result := importResult{Recording: v.ID, Name: spec.Title, Format: fm, Events: events, Library: root, Live: *follow, Status: v.Status}
@@ -301,7 +309,7 @@ func importError(store *Store, v State) error {
 	reason := v.Error
 	if dir, e := store.dir(v.ID); e == nil {
 		var left importReason
-		if readJSON(filepath.Join(dir, "segment-0001", importFailure), &left) == nil {
+		if readJSON(filepath.Join(dir, "segment-0001", importFailure), &left) == nil && left.Error != "" {
 			reason = left.Error
 		}
 	}
@@ -312,18 +320,16 @@ func importError(store *Store, v State) error {
 var importSilence = time.Minute
 
 // waitImportMark waits for the renderer to write a mark into its segment, or for
-// someone else to stop the recording. The state on disk cannot show that the
-// holder died, so the holder is asked as well.
-func waitImportMark(store *Store, id, name string) error {
+// someone else to stop the recording, and returns the state it is in then. The
+// state on disk cannot show that the holder died, so the holder is asked as well.
+func waitImportMark(store *Store, id, name string) (State, error) {
 	dir, e := store.dir(id)
 	if e != nil {
-		return e
+		return State{}, e
 	}
 	answered := time.Now()
 	for asked := answered; ; time.Sleep(100 * time.Millisecond) {
-		if _, e := os.Stat(filepath.Join(dir, "segment-0001", name)); e == nil {
-			return nil
-		}
+		_, unmarked := os.Stat(filepath.Join(dir, "segment-0001", name)) // before the state, which may be newer
 		v, e := importFailed(store, id)
 		if e == nil && time.Since(asked) >= time.Second {
 			var silent error
@@ -332,11 +338,21 @@ func waitImportMark(store *Store, id, name string) error {
 			if silent == nil {
 				answered = asked
 			} else if e == nil && time.Since(answered) > importSilence {
-				return fmt.Errorf("import %s: no answer from its recorder: %w", shortID(id), silent)
+				return v, fmt.Errorf("import %s: no answer from its recorder: %w", shortID(id), silent)
 			}
 		}
-		if e != nil || v.Status == "stopped" || v.Status == "paused" {
-			return e
+		if e != nil {
+			return v, e
+		}
+		switch v.Status {
+		case "pausing", "paused":
+			return v, fmt.Errorf("import %s was paused, which an import cannot be resumed from; end it with areel stop %s and import the source again", shortID(id), shortID(id))
+		case "stopping", "stopped":
+			return v, nil
+		case "recording":
+			if unmarked == nil {
+				return v, nil
+			}
 		}
 	}
 }
@@ -344,7 +360,11 @@ func waitImportMark(store *Store, id, name string) error {
 // waitImport waits for the renderer to write the whole source, stops the
 // recording and waits for it to be sealed.
 func waitImport(store *Store, id string) (State, error) {
-	if e := waitImportMark(store, id, importDrained); e != nil {
+	if v, e := waitImportMark(store, id, importDrained); e != nil {
+		return v, e
+	}
+	dir, e := store.dir(id)
+	if e != nil {
 		return State{}, e
 	}
 	v, e := store.ControlBound(id, "stop")
@@ -352,11 +372,16 @@ func waitImport(store *Store, id string) (State, error) {
 		return v, e
 	}
 	for deadline := time.Now().Add(30 * time.Minute); time.Now().Before(deadline); time.Sleep(200 * time.Millisecond) {
+		// The holder leaves only after sealing, or after failing to.
+		_, gone := call(dir, "status")
 		if loc, e := store.locate(id); e == nil && loc.Kind == "sealed" {
 			return store.read(id)
 		}
 		if v, e := importFailed(store, id); e != nil {
 			return v, e
+		}
+		if errors.Is(gone, errHolderAbsent) {
+			return State{}, fmt.Errorf("import %s was not sealed; run: areel recover %s", shortID(id), shortID(id))
 		}
 	}
 	return State{}, fmt.Errorf("import %s: not sealed after 30 minutes; see areel status %s", shortID(id), shortID(id))

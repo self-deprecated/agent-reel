@@ -40,16 +40,17 @@ type importReason struct {
 // Even a very large log takes seconds; a pipe that nobody closes never ends.
 var importReadLimit = 5 * time.Minute
 
-// firstRead calls done after the first Read that succeeds.
+// firstRead calls done after the first Read that succeeds, and fails that Read
+// if done does.
 type firstRead struct {
 	transcript.Source
-	done func()
+	done func() error
 }
 
 func (s *firstRead) Read() ([]transcript.Event, error) {
 	evs, e := s.Source.Read()
 	if e == nil && s.done != nil {
-		s.done()
+		e = s.done()
 		s.done = nil
 	}
 	return evs, e
@@ -152,7 +153,8 @@ func ImportFeed(dir string) error {
 // until then.
 func ImportRender(dir string) error {
 	e := importRender(dir)
-	if e != nil {
+	// A broken pipe only says that the capture failed first, for its own reason.
+	if e != nil && !errors.Is(e, syscall.EPIPE) {
 		_ = writeJSON(filepath.Join(dir, importFailure), importReason{e.Error()})
 	}
 	return e
@@ -202,6 +204,15 @@ func importRender(dir string) error {
 	}
 	limit := time.NewTimer(importReadLimit)
 	defer limit.Stop()
+	read := func() error {
+		if !limit.Stop() {
+			return errors.New("read too late")
+		}
+		if is.Follow && ctx.Err() == nil {
+			mark(importRead)
+		}
+		return nil
+	}
 	done := make(chan error, 1)
 	go func() {
 		src, e := transcript.Open(is.Source, transcript.Options{Format: is.Format, Thread: is.Thread})
@@ -211,9 +222,9 @@ func importRender(dir string) error {
 		}
 		defer src.Close()
 		if is.Follow {
-			done <- transcriptcast.Follow(ctx, &firstRead{src, func() { limit.Stop(); mark(importRead) }}, cast, is.Style, is.Title, time.Second)
+			done <- transcriptcast.Follow(ctx, &firstRead{src, read}, cast, is.Style, is.Title, time.Second)
 		} else {
-			done <- transcriptcast.Render(ctx, &firstRead{src, func() { limit.Stop() }}, cast, is.Style, is.Title, drained)
+			done <- transcriptcast.Render(ctx, &firstRead{src, read}, cast, is.Style, is.Title, drained)
 		}
 	}()
 	select {
