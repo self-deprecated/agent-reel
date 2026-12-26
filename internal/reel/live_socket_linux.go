@@ -155,9 +155,14 @@ func (p socketProc) snapshot(id ProcessIdentity) (recorderSocket, error) {
 			return zero, fmt.Errorf("invalid live FD")
 		}
 		target, err := p.link(base + "/fd/" + fd)
+		if errors.Is(err, os.ErrNotExist) {
+			// Closed since the listing, like the connection of a viewer that left.
+			// It is not counted; the listener itself must still be found below.
+			continue
+		}
 		if err != nil {
 			return zero, procDenied(err, err)
-		} // Concurrent close is unavailable, not guessed.
+		}
 		if !strings.HasPrefix(target, "socket:[") {
 			continue
 		}
