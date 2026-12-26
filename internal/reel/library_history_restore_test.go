@@ -1,15 +1,22 @@
 package reel
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/self-deprecated/agent-reel/internal/fidelity"
+	"github.com/self-deprecated/agent-reel/internal/seal"
 )
 
 // restoreFixture is one recording with three one-minute windows, sealed or
@@ -224,6 +231,7 @@ func TestHistoryRestoreRefusals(t *testing.T) {
 	}
 	source, _ := b.source()
 	for name, change := range map[string]func(*libraryHistoryBinding){
+		"file":      func(b *libraryHistoryBinding) { b.seal[0] ^= 1 },
 		"chain":     func(b *libraryHistoryBinding) { b.visual.Chain[0] ^= 1 },
 		"view":      func(b *libraryHistoryBinding) { b.visual.ViewSeq++ },
 		"state":     func(b *libraryHistoryBinding) { b.state.Status = "interrupted" },
@@ -240,9 +248,15 @@ func TestHistoryRestoreRefusals(t *testing.T) {
 			t.Error("the token ignores the", name)
 		}
 	}
-	b.activity.err = errors.New("unreadable")
-	if _, ok := b.source(); ok {
-		t.Error("a token names an activity selection that was not read")
+	unread := *b.activity
+	unread.err = errors.New("unreadable")
+	for name, b := range map[string]libraryHistoryBinding{
+		"an activity selection that was not read": {recording: b.recording, segment: 1, visual: b.visual, state: b.state, seal: b.seal, activity: &unread},
+		"a directory": {recording: b.recording, segment: 1, visual: b.visual, state: b.state, activity: b.activity},
+	} {
+		if _, ok := b.source(); ok {
+			t.Error("a token names", name)
+		}
 	}
 }
 
@@ -332,5 +346,227 @@ func TestExpiredLiveHistoryPageOffersToContinue(t *testing.T) {
 	}
 	if body := restoreGet(t, g, viewerURL(g.id, "history", 1, 0)+"&cutoff="+visualPinViewer(t, g, 1), 200); strings.Contains(body, "data-history-reopen") || !strings.Contains(body, `data-reopen="/recordings/`+g.id+`?mode=history&amp;segment=1&amp;at="`) {
 		t.Fatal("a playing page shows the button or lacks its target")
+	}
+}
+
+// fillHistories holds as many cutoffs as fit. The oldest is an unsealed
+// recording's: once evicted, nothing can bring it back to its viewer.
+func fillHistories(t *testing.T, g *visualGUI) (live *visualGUI, token string) {
+	t.Helper()
+	live = addVisualGUI(t, g.root, State{ID: strings.Repeat("b", 32), Target: fakeTarget("watched"), Status: "recording"})
+	restoreFill(t, live, "WATCHED", false)
+	for i := range historyCutoffsMax {
+		r := live
+		if i > 0 {
+			r = addRestoreSealed(t, g.root, 100+i)
+		}
+		s, e := g.h.history.pinShared(context.Background(), g.root, r.id, 1)
+		if e != nil {
+			t.Fatal(e)
+		}
+		if i == 0 {
+			token = s.Token
+		}
+	}
+	return live, token
+}
+
+// A refused token evicts nobody, however much of it is right, and costs a build
+// only when its first half is right and nothing held shows the second is not.
+func TestRefusedTokenEvictsNothing(t *testing.T) {
+	g := restoreFixture(t, true)
+	own := visualPinViewer(t, g, 1)
+	g.restart()
+	live, watched := fillHistories(t, g)
+	var builds atomic.Int32
+	g.h.history.onBuild = func() { builds.Add(1) }
+	refused := func(name, token string, want int32) {
+		t.Helper()
+		builds.Store(0)
+		if e := g.h.history.resolve(context.Background(), g.id, 1, token); !errors.Is(e, ErrHistoryUnavailable) {
+			t.Fatalf("%s: %v", name, e)
+		}
+		if builds.Load() != want || g.cutoffs() != historyCutoffsMax || !g.h.history.store.holds(watched) {
+			t.Fatalf("%s: %d builds, want %d; %d cutoffs, the watched one held: %v", name, builds.Load(), want, g.cutoffs(), g.h.history.store.holds(watched))
+		}
+	}
+	stale := own[:16] + strings.Repeat("0", 16)
+	for _, malformed := range []string{"", own[:16], own[:31], own + "0", strings.ToUpper(own), own[:31] + "/"} {
+		if malformed != own {
+			refused("malformed "+malformed, malformed, 0)
+		}
+	}
+	refused("wrong first half", strings.Repeat("0", 16)+own[16:], 0)
+	for range historyCutoffsMax + 1 {
+		refused("wrong second half", stale, 1)
+	}
+	// A pin that fails evicts nobody either.
+	if _, e := g.h.history.pinShared(context.Background(), g.root, g.id, 9); e == nil || !g.h.history.store.holds(watched) || g.cutoffs() != historyCutoffsMax {
+		t.Fatal("a failed pin evicted a cutoff", e)
+	}
+	restoreGet(t, g, "/history/"+live.id+"/1/"+watched+"/0", 200)
+
+	// With the recording's own cutoff held, its windows are known: no build.
+	restoreGet(t, g, "/history/"+g.id+"/1/"+own+"/0", 200)
+	watched = own
+	for range 3 {
+		refused("wrong second half beside the right one", stale, 0)
+	}
+}
+
+// Whether a cutoff is sealed follows the file it was built from. Here the file
+// goes, and the directory it came from is back, just before the build.
+func TestHistorySealedFollowsTheBuild(t *testing.T) {
+	g := newVisualGUI(t, "stopped")
+	g.begin(1, 80, 24)
+	g.view(0, visualGUIText("VIEW-AT-000"))
+	g.completeAt(300)
+	g.acknowledge()
+	aside := filepath.Join(t.TempDir(), "source")
+	g.state.Suppressed = true
+	g.saveState()
+	g.closeWriter()
+	if out, e := exec.Command("cp", "-a", g.dir, aside).CombinedOutput(); e != nil {
+		t.Fatal(e, string(out))
+	}
+	sealMarksGUI(t, g)
+	sealed := filepath.Join(g.root, g.id+".areel")
+	token := visualPinViewer(t, g, 1)
+	b, e := g.h.history.binding(context.Background(), g.id, 1, token)
+	if e != nil {
+		t.Fatal(e)
+	}
+	f, e := seal.Open(sealed)
+	if e != nil {
+		t.Fatal(e)
+	}
+	f.Close()
+	if !bytes.Equal(b.seal, f.Digest) {
+		t.Fatalf("bound to %x, the file is %x", b.seal, f.Digest)
+	}
+	for _, restore := range []bool{false, true} {
+		g.restart()
+		g.h.history.onBuild = func() {
+			if e := errors.Join(os.Rename(sealed, sealed+".away"), os.Rename(aside, g.dir)); e != nil {
+				t.Fatal(e)
+			}
+		}
+		if restore {
+			if e := g.h.history.resolve(context.Background(), g.id, 1, token); !errors.Is(e, ErrHistoryUnavailable) || g.cutoffs() != 0 {
+				t.Fatal("a directory was served under a sealed file's token", e)
+			}
+		} else {
+			s, e := g.h.history.pinShared(context.Background(), g.root, g.id, 1)
+			if e != nil {
+				t.Fatal(e)
+			}
+			b, e := g.h.history.binding(context.Background(), g.id, 1, s.Token)
+			if e != nil || b.seal != nil || s.Token[:16] == token[:16] {
+				t.Fatalf("a directory was pinned as sealed: %s, like %s, %v", s.Token, token, e)
+			}
+		}
+		if e := errors.Join(os.Rename(g.dir, aside), os.Rename(sealed+".away", sealed)); e != nil {
+			t.Fatal(e)
+		}
+	}
+}
+
+// Two sealed files that differ only in a fidelity finding, which neither the
+// views' chain nor any count shows, do not answer for each other.
+func TestSealedHistoryTokenNamesTheFile(t *testing.T) {
+	sealed := func(detail string) (*visualGUI, libraryHistoryBinding) {
+		g := newVisualGUI(t, "stopped")
+		g.begin(1, 80, 24)
+		g.view(0, visualGUIText("SAME"))
+		g.finding(1, fidelity.ClassPalette, fidelity.KindOpen, detail)
+		g.completeAt(300)
+		g.acknowledge()
+		sealMarksGUI(t, g)
+		b, e := observeHistory(context.Background(), g.root, g.id, 1)
+		if e != nil {
+			t.Fatal(e)
+		}
+		return g, b
+	}
+	one, a := sealed("one")
+	two, b := sealed("two")
+	digest := b.seal
+	b.seal = a.seal
+	first, _ := a.source()
+	if second, _ := b.source(); first != second {
+		t.Fatal("the files differ in more than their finding")
+	}
+	b.seal = digest
+	token := visualPinViewer(t, one, 1)
+	if e := two.h.history.resolve(context.Background(), two.id, 1, token); !errors.Is(e, ErrHistoryUnavailable) {
+		t.Fatal("another file answered for the token", e)
+	}
+}
+
+// A binding lives exactly as long as its cutoff, whatever expires, is evicted or
+// restored around it.
+func TestHistoryBindingFollowsItsCutoff(t *testing.T) {
+	g := restoreFixture(t, true)
+	token := visualPinViewer(t, g, 1)
+	h := g.h.history
+	ctx := context.Background()
+	// A slow request that saw the token expired must not undo its restoring.
+	g.expireHistory()
+	b, e := h.binding(ctx, g.id, 1, token)
+	if e != nil {
+		t.Fatal(e)
+	}
+	h.forget(token)
+	if kept, ok := h.bindings[token]; !ok || kept.visual != b.visual {
+		t.Fatal("a held cutoff lost its binding, or restoring returned another one")
+	}
+	// A cutoff that is gone is neither bound nor shared.
+	key := historySharedKey{g.id, 1}
+	h.store.mu.Lock()
+	cutoff := h.store.cutoffs[token].cutoff
+	delete(h.store.cutoffs, token)
+	h.store.mu.Unlock()
+	_ = cutoff.Close()
+	if _, e := h.bind(token, &b, key, true); !errors.Is(e, ErrHistoryUnavailable) || len(h.bindings) != 0 || len(h.shared) != 0 {
+		t.Fatal("bound a cutoff that is gone", e, len(h.bindings), len(h.shared))
+	}
+
+	// More recordings than fit, all asked for at once, while cutoffs vanish.
+	recordings, tokens := []*visualGUI{g}, []string{token}
+	for i := range historyCutoffsMax + 2 {
+		r := addRestoreSealed(t, g.root, i)
+		s, e := h.pinShared(ctx, g.root, r.id, 1)
+		if e != nil {
+			t.Fatal(e)
+		}
+		recordings, tokens = append(recordings, r), append(tokens, s.Token)
+	}
+	var group sync.WaitGroup
+	for worker := range 6 {
+		group.Go(func() {
+			for i := range 30 {
+				n := (worker*7 + i) % len(recordings)
+				b, e := h.binding(ctx, recordings[n].id, 1, tokens[n])
+				if e != nil || b.recording != recordings[n].id || b.visual == nil {
+					t.Errorf("%d: %v", n, e)
+				}
+				if i%10 == 9 {
+					g.expireHistory()
+				}
+			}
+		})
+	}
+	group.Wait()
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.store.mu.Lock()
+	defer h.store.mu.Unlock()
+	if n := len(h.store.cutoffs); n == 0 || n > historyCutoffsMax {
+		t.Fatal("cutoffs held", n)
+	}
+	for token := range h.store.cutoffs {
+		if _, ok := h.bindings[token]; !ok {
+			t.Error("a held cutoff has no binding")
+		}
 	}
 }

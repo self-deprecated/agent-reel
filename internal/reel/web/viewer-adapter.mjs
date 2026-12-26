@@ -24,16 +24,21 @@ if (frame) {
   // same position, opened only by the user. One request asks why it stopped;
   // nothing here retries.
   const offerReopen = async () => {
+    const at = Math.max(0, Math.floor(position * 1000) / 1000);
+    const label = clock(at).replace(/^0(?=\d:)/, ''); // 1:10, as Go writes it
     const link = document.createElement('a');
     link.className = 'notice-action'; link.dataset.historyReopen = '';
-    link.href = frame.dataset.reopen + String(Math.floor(position * 1000) / 1000);
-    link.textContent = `Try again from ${clock(position)}`;
+    link.href = frame.dataset.reopen + at;
+    link.textContent = `Try again from ${label}`;
     status.after(link);
     try {
       const response = await fetch(frame.dataset.history, { method: 'HEAD', cache: 'no-store', credentials: 'same-origin' });
+      if (response.status === 503) setStatus('Playback stopped: the library is busy.', true, 'unavailable');
+      // The history is there, so one window failed: which way is not known here.
+      if (response.ok) setStatus('Playback unavailable. The library was busy, or this part of the history is not complete or supported.', true, 'unavailable');
       if (response.status !== 410) return;
       setStatus('This saved view has expired. The recording may have grown since.', true, 'unavailable');
-      link.textContent = `Continue from ${clock(position)}`;
+      link.textContent = `Continue from ${label}`;
     } catch {
       setStatus('Playback stopped: the library is not answering.', true, 'unavailable');
     }
