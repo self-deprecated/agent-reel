@@ -212,17 +212,147 @@ test("rate limit: 33 events in one tick make 32 spawns, then 8 per second", asyn
   expect(t.spawns.length).toBe(65);
 });
 
-test("in-flight cap: at most 4 children until one exits or fails", async () => {
+test("in-flight cap: at most 4 children, the next event starts when one exits or fails", async () => {
   const t = await setup({ exit: "never" });
-  for (let i = 0; i < 6; i++) await t.hooks["chat.message"]({ sessionID: "ses_root" }, {});
+  for (let i = 0; i < 6; i++) await toolPart(t.bus, "ses_root", `call_${i}`, "running", `t${i}`);
+  expect(t.spawns.length).toBe(4);
+  t.spawns[2].child.stdin.emit("error", new Error("EPIPE")); // not an exit
   expect(t.spawns.length).toBe(4);
   t.spawns[0].child.emit("exit", 0, null);
   t.spawns[0].child.emit("exit", 0, null); // counted once
+  expect(t.spawns.length).toBe(5);
   t.spawns[1].child.emit("error", new Error("ENOENT"));
   t.spawns[1].child.emit("exit", 1, null); // the same child: still one slot
-  t.spawns[2].child.stdin.emit("error", new Error("EPIPE")); // not an exit
-  for (let i = 0; i < 4; i++) await t.hooks["chat.message"]({ sessionID: "ses_root" }, {});
   expect(t.spawns.length).toBe(6);
+  for (let i = 6; i < 9; i++) await toolPart(t.bus, "ses_root", `call_${i}`, "running", `t${i}`);
+  expect(t.spawns.length).toBe(6); // 4 still running
+  expect(t.events().map(e => e.tool.name)).toEqual(["t0", "t1", "t2", "t3", "t4", "t5"]);
+});
+
+// Runs waves of parallel tools whose children take childMs, on a fake clock.
+async function waves({ parallel, count, toolMs, childMs }) {
+  const t = await setup({ exit: "never" });
+  let settled = 0, peak = 0;
+  const ends = []; // exit time of each spawn, in spawn order
+  const note = () => {
+    while (ends.length < t.spawns.length) ends.push(t.clock.t + childMs);
+    peak = Math.max(peak, t.spawns.length - settled);
+  };
+  const advance = ms => {
+    const to = t.clock.t + ms;
+    for (note(); settled < ends.length && ends[settled] <= to; note()) {
+      t.clock.t = ends[settled];
+      t.spawns[settled++].child.emit("exit", 0, null);
+    }
+    t.clock.t = to;
+  };
+  const wanted = [];
+  for (let w = 0; w < count; w++) {
+    for (const [status, event] of [["running", "tool.start"], ["completed", "tool.end"]]) {
+      for (let i = 0; i < parallel; i++) {
+        await toolPart(t.bus, "ses_root", `call_${w}_${i}`, status, `t${w}_${i}`);
+        wanted.push(`${event} t${w}_${i}`);
+        note();
+      }
+      advance(toolMs);
+    }
+  }
+  return { wanted, sent: t.events().map(e => `${e.event} ${e.tool.name}`), peak };
+}
+
+test("parallel tools lose nothing, start in order and never run over 4 children", async () => {
+  // 32 at once is the whole burst, which takes 4 s to refill.
+  for (const [parallel, toolMs] of [[1, 1000], [4, 1000], [8, 1000], [32, 4000]]) {
+    const r = await waves({ parallel, count: 5, toolMs, childMs: 15 });
+    expect(r.sent).toEqual(r.wanted);
+    expect(r.peak).toBe(Math.min(parallel, 4));
+  }
+});
+
+test("an event that waited over a second is dropped, not sent late", async () => {
+  const t = await setup({ exit: "never" });
+  for (let i = 0; i < 5; i++) await toolPart(t.bus, "ses_root", `call_${i}`, "running", `t${i}`);
+  t.clock.t += 600;
+  await toolPart(t.bus, "ses_root", "call_5", "running", "t5");
+  t.clock.t += 401; // t4 has waited 1001 ms, t5 401 ms
+  t.spawns[0].child.emit("exit", 0, null);
+  expect(t.events().map(e => e.tool.name)).toEqual(["t0", "t1", "t2", "t3", "t5"]);
+});
+
+test("children that never exit: 4 processes and at most 32 waiting events", async () => {
+  const t = await setup({ exit: "never" });
+  const start = (t, i) => toolPart(t.bus, "ses_root", `call_${i}`, "running", `t${i}`);
+  for (let i = 0; i < 32; i++) await start(t, i); // the burst: 4 run, 28 wait
+  t.clock.t += 1000;
+  for (let i = 32; i < 40; i++) await start(t, i); // 4 more fit, 4 overflow
+  expect(t.spawns.length).toBe(4);
+  for (let i = 0; i < t.spawns.length; i++) t.spawns[i].child.emit("exit", 0, null);
+  expect(t.events().map(e => e.tool.name)).toEqual(Array.from({ length: 36 }, (_, i) => `t${i}`));
+
+  const stuck = await setup({ exit: "never" });
+  for (let i = 0; i < 1000; i++) {
+    stuck.clock.t += 125;
+    await start(stuck, i);
+  }
+  expect(stuck.spawns.length).toBe(4);
+  stuck.spawns[0].child.emit("exit", 0, null); // only the last second is left
+  expect(stuck.events()[4].tool.name).toBe("t991");
+});
+
+test("a queue full of late events makes room for a fresh one", async () => {
+  const t = await setup({ exit: "never" });
+  for (let i = 0; i < 32; i++) await toolPart(t.bus, "ses_root", `call_${i}`, "running", `t${i}`);
+  t.clock.t += 500;
+  for (let i = 32; i < 36; i++) await toolPart(t.bus, "ses_root", `call_${i}`, "running", `t${i}`); // 32 wait
+  t.clock.t += 1001;
+  await toolPart(t.bus, "ses_root", "call_36", "running", "fresh");
+  t.spawns[0].child.emit("exit", 0, null);
+  expect(t.events().slice(4).map(e => e.tool.name)).toEqual(["fresh"]);
+});
+
+test("session ends go out at once behind stuck children, a full queue and an empty bucket", async () => {
+  const t = await setup({ exit: "never" });
+  await created(t.bus, "ses_a");
+  await created(t.bus, "ses_b");
+  for (let i = 0; i < 30; i++) await toolPart(t.bus, "ses_a", `call_${i}`, "running");
+  t.clock.t += 500; // 4 tokens: 4 run, 32 wait, none left
+  for (let i = 30; i < 100; i++) await toolPart(t.bus, "ses_a", `call_${i}`, "running");
+  expect(t.spawns.length).toBe(4);
+  await t.hooks.dispose();
+  expect(t.events().slice(4)).toEqual([ev("session.end", "ses_a"), ev("session.end", "ses_b")]);
+  t.clock.t += 125; // one token: the ends took none
+  await toolPart(t.bus, "ses_c", "call_c", "running");
+  for (let i = 0; i < t.spawns.length; i++) t.spawns[i].child.emit("exit", 0, null);
+  // Nothing that waited before the session ends follows them.
+  expect(t.events().slice(6)).toEqual([ev("tool.start", "ses_c", { tool: { name: "bash" } })]);
+});
+
+test("waiting session ends keep their reserve of 8 children, also over a second dispose", async () => {
+  const ends = n => Array.from({ length: n }, (_, i) => ev("session.end", `ses_${i}`));
+  const t = await setup({ exit: "never" });
+  for (let i = 0; i < 12; i++) await created(t.bus, `ses_${i}`); // 4 run and stay stuck
+  await t.hooks.dispose();
+  await t.hooks.dispose();
+  expect(t.events().slice(4)).toEqual(ends(4));
+  for (let i = 4; i < 12; i++) {
+    t.spawns[i].child.emit("exit", 0, null); // each exit starts the next end
+    expect(t.events().slice(4)).toEqual(ends(Math.min(i + 1, 12)));
+  }
+  // Without stuck children the first exit already starts the ninth end.
+  const free = await setup({ exit: "never" });
+  for (let i = 0; i < 12; i++) await created(free.bus, `ses_${i}`);
+  for (let i = 0; i < free.spawns.length; i++) free.spawns[i].child.emit("exit", 0, null);
+  await free.hooks.dispose();
+  expect(free.events().slice(12)).toEqual(ends(8));
+  free.spawns[12].child.emit("exit", 0, null);
+  expect(free.events().slice(12)).toEqual(ends(9));
+});
+
+test("a missing areel fails each admitted event once", async () => {
+  const t = await setup({ exit: "never" });
+  for (let i = 0; i < 100; i++) await toolPart(t.bus, "ses_root", `call_${i}`, "running");
+  for (let i = 0; i < t.spawns.length; i++) t.spawns[i].child.emit("error", new Error("ENOENT"));
+  expect(t.spawns.length).toBe(32); // the burst, no retries
 });
 
 test("no hook is awaited on the child and nothing throws out of a hook", async () => {
