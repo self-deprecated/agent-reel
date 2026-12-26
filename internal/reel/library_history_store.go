@@ -20,7 +20,6 @@ var (
 
 // historyCutoffsMax bounds the cutoffs one store holds (memory: each keeps a
 // planned index and an open reader; disk: each keeps its own window cache).
-// While a pin builds, the one being built exists beside them.
 // A pin beyond it evicts the least recently used cutoff rather than refusing,
 // so page loads never exhaust history. An evicted token answers 410 like an
 // expired one; a cutoff is only evicted after every other held cutoff was used
@@ -63,8 +62,6 @@ type historyStoredCutoff struct {
 // at a time. Reads renew a 30-minute idle lease, never the selected source
 // cutoff; a full store evicts the least recently used cutoff. A paused tab
 // whose lease expires gets an explicit refusal; it never starts following Live.
-// Only a sealed recording's cutoff may be pinned again under its token, by the
-// owner of the bindings (libraryHistory.restore).
 // Parent must Close on shutdown, including hijacked-stream shutdown paths.
 type HistoryStore struct {
 	mu               sync.Mutex
@@ -82,10 +79,6 @@ type HistorySelection struct {
 	Duration    float64
 	Windows     int
 	SourceBytes int64
-}
-
-func historySelection(token string, cutoff historyCutoff) HistorySelection {
-	return HistorySelection{Token: token, Duration: cutoff.Duration(), Windows: cutoff.WindowCount(), SourceBytes: cutoff.SourceBytes()}
 }
 
 func NewHistoryStore(tempParent string) *HistoryStore {
@@ -106,19 +99,7 @@ func (s *HistoryStore) pin(ctx context.Context, build func(context.Context) (his
 // build gate, so concurrent pins of the same source share one cutoff) reuse may
 // name a held token; its selection is returned, its lease renewed, and build
 // is not called.
-func (s *HistoryStore) pinReuse(ctx context.Context, reuse func(context.Context) (string, bool), build func(context.Context) (historyCutoff, error)) (HistorySelection, error) {
-	return s.pinNamed(ctx, reuse, build, nil, nil)
-}
-
-// pinNamed is pinReuse with two optional steps. name gives the token of the
-// cutoff build returned; an empty one is random, and a cutoff already held
-// under it is kept. bind runs last, with the selection about to be returned and
-// still under the build gate, so no other pin can evict the cutoff before its
-// owner has recorded it.
-func (s *HistoryStore) pinNamed(ctx context.Context, reuse func(context.Context) (string, bool), build func(context.Context) (historyCutoff, error), name func() string, bind func(HistorySelection) error) (selection HistorySelection, err error) {
-	if bind == nil {
-		bind = func(HistorySelection) error { return nil }
-	}
+func (s *HistoryStore) pinReuse(ctx context.Context, reuse func(context.Context) (string, bool), build func(context.Context) (historyCutoff, error)) (selection HistorySelection, err error) {
 	if build == nil {
 		return selection, fmt.Errorf("history requires a cutoff builder")
 	}
@@ -172,10 +153,18 @@ func (s *HistoryStore) pinNamed(ctx context.Context, reuse func(context.Context)
 	}
 	if reuse != nil {
 		if token, ok := reuse(ctx); ok {
-			if held, ok := s.renew(token); ok {
-				return held, bind(held)
+			if held, e := s.Selection(token); e == nil {
+				return held, nil
 			}
 		}
+	}
+	// Make room only for a cutoff that will be built. The build gate is held,
+	// so no other pin can add a cutoff meanwhile.
+	s.mu.Lock()
+	evicted = s.evictLocked()
+	s.mu.Unlock()
+	if err = closeHistoryCutoffs(evicted); err != nil {
+		return selection, err
 	}
 	cutoff, err := build(ctx)
 	if err != nil {
@@ -184,33 +173,12 @@ func (s *HistoryStore) pinNamed(ctx context.Context, reuse func(context.Context)
 	if cutoff == nil {
 		return selection, fmt.Errorf("history builder returned no cutoff")
 	}
-	key := ""
-	if name != nil {
-		key = name()
-	}
-	if key == "" {
-		var token [16]byte
-		if _, err = rand.Read(token[:]); err != nil {
-			_ = cutoff.Close()
-			return selection, err
-		}
-		key = hex.EncodeToString(token[:])
-	} else if held, ok := s.renew(key); ok {
-		return held, errors.Join(cutoff.Close(), bind(held))
-	}
-	// Make room only for a cutoff that exists and is wanted: a build that fails
-	// or is refused evicts nothing. The build gate is held, so no other pin can
-	// add a cutoff meanwhile.
-	s.mu.Lock()
-	evicted = nil
-	if !s.closed && ctx.Err() == nil {
-		evicted = s.evictLocked()
-	}
-	s.mu.Unlock()
-	if err = closeHistoryCutoffs(evicted); err != nil {
+	var token [16]byte
+	if _, err = rand.Read(token[:]); err != nil {
 		_ = cutoff.Close()
 		return selection, err
 	}
+	key := hex.EncodeToString(token[:])
 	s.mu.Lock()
 	if s.closed || ctx.Err() != nil {
 		s.mu.Unlock()
@@ -223,8 +191,7 @@ func (s *HistoryStore) pinNamed(ctx context.Context, reuse func(context.Context)
 	s.uses++
 	s.cutoffs[key] = historyStoredCutoff{cutoff: cutoff, touched: s.now(), used: s.uses}
 	s.mu.Unlock()
-	selection = historySelection(key, cutoff)
-	return selection, bind(selection)
+	return HistorySelection{Token: key, Duration: cutoff.Duration(), Windows: cutoff.WindowCount(), SourceBytes: cutoff.SourceBytes()}, nil
 }
 
 // evictLocked removes least recently used cutoffs until one more fits. The
@@ -292,7 +259,7 @@ func (s *HistoryStore) Selection(token string) (HistorySelection, error) {
 	if err != nil {
 		return HistorySelection{}, err
 	}
-	return historySelection(token, cutoff), nil
+	return HistorySelection{Token: token, Duration: cutoff.Duration(), Windows: cutoff.WindowCount(), SourceBytes: cutoff.SourceBytes()}, nil
 }
 
 // Index keeps its context-free signature for callers outside a request.
@@ -308,30 +275,6 @@ func (s *HistoryStore) IndexContext(ctx context.Context, token, prefix string) (
 		return nil, err
 	}
 	return cutoff.Index(ctx, prefix)
-}
-
-// renew returns the selection of a cutoff that is held, idle or not, and renews
-// its lease. Unlike Selection it closes nothing, so another cutoff's failure
-// never reads as this one being gone.
-func (s *HistoryStore) renew(token string) (HistorySelection, bool) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	entry, ok := s.cutoffs[token]
-	if !ok {
-		return HistorySelection{}, false
-	}
-	s.uses++
-	entry.touched, entry.used = s.now(), s.uses
-	s.cutoffs[token] = entry
-	return historySelection(token, entry.cutoff), true
-}
-
-// holds reports, without renewing the lease, whether a token's cutoff is live.
-func (s *HistoryStore) holds(token string) bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	entry, ok := s.cutoffs[token]
-	return ok && !s.closed && s.now().Sub(entry.touched) < historyCutoffIdle
 }
 
 // windowCached reports, without renewing the lease, whether a live cutoff has

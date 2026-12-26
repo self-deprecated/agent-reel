@@ -1,11 +1,7 @@
 package reel
 
 import (
-	"bytes"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -13,9 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"time"
 
-	"github.com/self-deprecated/agent-reel/internal/activitystore"
 	"github.com/self-deprecated/agent-reel/internal/visualstore"
 )
 
@@ -31,12 +25,8 @@ type libraryHistoryBinding struct {
 	visual    *visualstore.Selection
 	activity  *libraryActivityPin
 	state     *State
-	// seal is the digest of the sealed file the cutoff was built from, nil when
-	// it was built from a recording's directory.
-	seal []byte
 }
 type libraryHistory struct {
-	root     string
 	mu       sync.Mutex
 	store    *HistoryStore
 	bindings map[string]libraryHistoryBinding
@@ -46,12 +36,10 @@ type libraryHistory struct {
 	// visual configures visual/1 cutoffs; tests may lower its budgets or set its
 	// probes before pinning. Production uses the defaults.
 	visual visualHistoryConfig
-	// onBuild, a test probe, runs once per cutoff build.
-	onBuild func()
 }
 
-func newLibraryHistory(root string) *libraryHistory {
-	return &libraryHistory{root: root, store: NewHistoryStore(""), bindings: make(map[string]libraryHistoryBinding), shared: make(map[historySharedKey]string), visual: visualHistoryConfig{budgets: defaultVisualHistoryBudgets()}}
+func newLibraryHistory() *libraryHistory {
+	return &libraryHistory{store: NewHistoryStore(""), bindings: make(map[string]libraryHistoryBinding), shared: make(map[historySharedKey]string), visual: visualHistoryConfig{budgets: defaultVisualHistoryBudgets()}}
 }
 
 type historySharedKey struct {
@@ -85,171 +73,70 @@ func (h *libraryHistory) pinShared(ctx context.Context, root, id string, number 
 		}
 		return token, h.unchanged(ctx, root, id, b)
 	}
-	selection, _, e := h.pinWith(ctx, root, id, number, reuse, "", true)
+	selection, e := h.pinWith(ctx, root, id, number, reuse)
+	if e == nil {
+		h.mu.Lock()
+		h.shared[key] = selection.Token
+		h.mu.Unlock()
+	}
 	return selection, e
 }
 
 // unchanged reports whether a fresh observation of the recording equals the
-// binding's frozen visual selection, pin-time state and activity selection, and
-// still comes from the same sealed file, or from none.
+// binding's frozen visual selection, pin-time state and activity selection.
 func (h *libraryHistory) unchanged(ctx context.Context, root, id string, b libraryHistoryBinding) bool {
-	now, e := observeHistory(ctx, root, id, b.segment)
-	return e == nil && bytes.Equal(now.seal, b.seal) && reflect.DeepEqual(*now.visual, *b.visual) && reflect.DeepEqual(*now.state, *b.state) &&
-		now.activity.absent == b.activity.absent && reflect.DeepEqual(now.activity.selection.selection, b.activity.selection.selection)
-}
-
-// observeHistory reads what a cutoff pinned now would be bound to, without
-// building one.
-func observeHistory(ctx context.Context, root, id string, segment int) (libraryHistoryBinding, error) {
-	g := newLibraryGuard(ctx)
-	reader, state, e := libraryVisualReader(ctx, root, id, g)
+	reader, state, e := libraryVisualReader(ctx, root, id, newLibraryGuard(ctx))
 	if e != nil {
-		return libraryHistoryBinding{}, e
+		return false
 	}
 	sel, e := reader.Snapshot(ctx)
-	digest, de := reader.SealDigest(ctx)
-	if e = errors.Join(e, de, reader.Close()); e != nil {
-		return libraryHistoryBinding{}, e
+	_ = reader.Close()
+	if e != nil || !reflect.DeepEqual(sel, *b.visual) || !reflect.DeepEqual(state, *b.state) {
+		return false
 	}
 	activity := pinActivityIndexed(ctx, root, id, sel)
-	// Each of these opened the recording by its path: it must be the same one.
-	return libraryHistoryBinding{recording: id, segment: segment, visual: &sel, activity: activity, state: &state, seal: digest}, errors.Join(activity.err, g.check())
-}
-
-// A sealed recording never changes, so its cutoff's token is derived from what
-// the cutoff serves instead of drawn at random. The first half (source) names
-// the recording, segment, sealed file by its digest, visual selection with its
-// chain, state and activity selection; the second half the planned index, so a
-// library that cuts windows differently never answers for an index an open page
-// already holds. A token that outlived its cutoff can therefore prove what it
-// stood for (restore).
-const sealedHistoryTokenVersion = "sealed-history/1"
-
-func (b libraryHistoryBinding) source() (string, bool) {
-	if b.seal == nil || b.visual == nil || b.state == nil || b.activity == nil || b.activity.err != nil {
-		return "", false
-	}
-	raw, e := json.Marshal(struct {
-		Version, Recording string
-		Segment            int
-		Seal               []byte
-		Visual             *visualstore.Selection
-		State              *State
-		ActivityAbsent     bool
-		Activity           activitystore.Selection
-	}{sealedHistoryTokenVersion, b.recording, b.segment, b.seal, b.visual, b.state, b.activity.absent, b.activity.selection.selection})
-	if e != nil {
-		return "", false
-	}
-	sum := sha256.Sum256(raw)
-	return hex.EncodeToString(sum[:8]), true
-}
-
-// sealedHistoryToken is the token of a cutoff built from a sealed file, or ""
-// (a random token) when it was not, or what it serves cannot be named.
-func sealedHistoryToken(b libraryHistoryBinding, cutoff *visualHistoryCutoff) string {
-	source, ok := b.source()
-	if !ok {
-		return ""
-	}
-	index, e := cutoff.index("/history/" + zeroToken + "/1/" + zeroToken + "/")
-	if e != nil {
-		return ""
-	}
-	sum := sha256.Sum256(append([]byte(source), index...))
-	return source + hex.EncodeToString(sum[:8])
-}
-
-// restore pins a dead token again (the library restarted, the lease expired or
-// newer cutoffs evicted it), only when the token proves that it stood for
-// exactly what the sealed recording holds now. Everything else, always
-// including a recording that is not sealed, is refused: reopening it is the
-// user's choice, because it may have moved on. A refusal evicts nothing. Only a
-// token whose first half is right can cost a build, and none does while the
-// recording's cutoff is held under another token, which shows that its windows
-// are now cut differently. Requests for one token share one build.
-func (h *libraryHistory) restore(ctx context.Context, id string, segment int, token string) (libraryHistoryBinding, error) {
-	refused := libraryHistoryBinding{}
-	// Cheap refusals first. Whether the cutoff is sealed is decided below, by
-	// the file that observeHistory and the build open.
-	if !validID.MatchString(token) {
-		return refused, ErrHistoryUnavailable
-	}
-	if location, e := libraryLocate(h.root, id, newLibraryGuard(ctx)); e != nil || location.Kind != "sealed" {
-		return refused, ErrHistoryUnavailable
-	}
-	now, e := observeHistory(ctx, h.root, id, segment)
-	if e != nil {
-		return refused, ErrHistoryUnavailable
-	}
-	source, ok := now.source()
-	if !ok || !strings.HasPrefix(token, source) {
-		return refused, ErrHistoryUnavailable
-	}
-	h.mu.Lock()
-	shared := h.shared[historySharedKey{id, segment}]
-	h.mu.Unlock()
-	if shared != token && strings.HasPrefix(shared, source) && h.store.holds(shared) {
-		return refused, ErrHistoryUnavailable
-	}
-	held := func(context.Context) (string, bool) { return token, true }
-	_, b, e := h.pinWith(ctx, h.root, id, segment, held, token, true)
-	return b, e
+	return activity.err == nil && activity.absent == b.activity.absent && reflect.DeepEqual(activity.selection.selection, b.activity.selection.selection)
 }
 
 func (h *libraryHistory) pinVisual(ctx context.Context, root, id string, number int) (HistorySelection, error) {
-	selection, _, e := h.pinWith(ctx, root, id, number, nil, "", false)
-	return selection, e
+	return h.pinWith(ctx, root, id, number, nil)
 }
 
-// pinWith builds and binds a cutoff unless reuse names a held one, and returns
-// it with its binding. want, when set, is the only token it may have. share
-// makes it the cutoff that page loads of the segment reuse.
-func (h *libraryHistory) pinWith(ctx context.Context, root, id string, number int, reuse func(context.Context) (string, bool), want string, share bool) (HistorySelection, libraryHistoryBinding, error) {
+func (h *libraryHistory) pinWith(ctx context.Context, root, id string, number int, reuse func(context.Context) (string, bool)) (HistorySelection, error) {
 	config := h.visual
-	var built *libraryHistoryBinding
-	var token string
-	var bound libraryHistoryBinding
-	selection, e := h.store.pinNamed(ctx, reuse, func(ctx context.Context) (historyCutoff, error) {
-		if h.onBuild != nil {
-			h.onBuild()
+	var sel visualstore.Selection
+	var activity *libraryActivityPin
+	var state State
+	reused := false
+	probe := reuse
+	if reuse != nil {
+		probe = func(ctx context.Context) (string, bool) {
+			token, ok := reuse(ctx)
+			reused = ok
+			return token, ok
 		}
+	}
+	selection, e := h.store.pinReuse(ctx, probe, func(ctx context.Context) (historyCutoff, error) {
+		reused = false
 		cutoff, e := buildVisualHistory(ctx, h.store.tempParent, root, id, number, config)
 		if e != nil {
 			return nil, e
 		}
-		sel, state := cutoff.Selection(), cutoff.State()
-		// Sealed or not is asked of the file the cutoff reads, never of the path.
-		digest, e := cutoff.reader.SealDigest(ctx)
-		if e != nil {
-			return nil, errors.Join(e, cutoff.Close())
-		}
+		sel, state = cutoff.Selection(), cutoff.State()
 		// The activity selection is frozen now, under the same build admission
 		// and right after the visual one, never lazily at a first read.
-		activity := pinActivityIndexed(ctx, root, id, sel)
+		activity = pinActivityIndexed(ctx, root, id, sel)
 		// Marks on the timeline come from that same activity selection; they
 		// are optional, so a failure leaves the index without them.
 		_ = cutoff.addActivityMarks(ctx, root, id, activity)
-		built = &libraryHistoryBinding{recording: id, segment: number, visual: &sel, activity: activity, state: &state, seal: digest}
-		token = sealedHistoryToken(*built, cutoff)
-		if want != "" && token != want {
-			return nil, errors.Join(ErrHistoryUnavailable, cutoff.Close())
-		}
 		return cutoff, nil
-	}, func() string { return token }, func(selection HistorySelection) (e error) {
-		bound, e = h.bind(selection.Token, built, historySharedKey{id, number}, share)
-		return e
 	})
-	if e != nil {
-		return HistorySelection{}, libraryHistoryBinding{}, e
+	if e != nil || reused {
+		return selection, e
 	}
-	return selection, bound, nil
+	return h.bind(selection, libraryHistoryBinding{recording: id, segment: number, visual: &sel, activity: activity, state: &state})
 }
-
-// bind records what a held cutoff is bound to, or finds it when built is nil (a
-// reused cutoff). It runs under the store's build gate, where nothing evicts; a
-// cutoff that is gone all the same (the store closed) is not bound.
-func (h *libraryHistory) bind(token string, built *libraryHistoryBinding, key historySharedKey, share bool) (libraryHistoryBinding, error) {
+func (h *libraryHistory) bind(selection HistorySelection, binding libraryHistoryBinding) (HistorySelection, error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	h.store.mu.Lock()
@@ -264,34 +151,12 @@ func (h *libraryHistory) bind(token string, built *libraryHistoryBinding, key hi
 			delete(h.shared, key)
 		}
 	}
-	if _, ok := h.store.cutoffs[token]; !ok {
-		return libraryHistoryBinding{}, ErrHistoryUnavailable
+	if h.store.closed {
+		return HistorySelection{}, ErrHistoryUnavailable
 	}
-	if built != nil {
-		h.bindings[token] = *built
-	}
-	b, ok := h.bindings[token]
-	if !ok {
-		return libraryHistoryBinding{}, ErrHistoryUnavailable
-	}
-	if share {
-		h.shared[key] = token
-	}
-	return b, nil
+	h.bindings[selection.Token] = binding
+	return selection, nil
 }
-
-// forget drops a binding whose cutoff is gone. One that another request has
-// restored meanwhile stays.
-func (h *libraryHistory) forget(token string) {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	h.store.mu.Lock()
-	defer h.store.mu.Unlock()
-	if _, ok := h.store.cutoffs[token]; !ok {
-		delete(h.bindings, token)
-	}
-}
-
 func (h *libraryHistory) binding(ctx context.Context, id string, segment int, token string) (libraryHistoryBinding, error) {
 	if e := ctx.Err(); e != nil {
 		return libraryHistoryBinding{}, e
@@ -299,20 +164,20 @@ func (h *libraryHistory) binding(ctx context.Context, id string, segment int, to
 	h.mu.Lock()
 	b, ok := h.bindings[token]
 	h.mu.Unlock()
-	if ok {
-		if b.recording != id || b.segment != segment {
-			return libraryHistoryBinding{}, ErrHistoryUnavailable
-		}
-		if _, e := h.store.Selection(token); e == nil {
-			return b, nil
-		}
-		h.forget(token)
+	if !ok || b.recording != id || b.segment != segment {
+		return libraryHistoryBinding{}, ErrHistoryUnavailable
 	}
-	return h.restore(ctx, id, segment, token)
+	if _, e := h.store.Selection(token); e != nil {
+		h.mu.Lock()
+		delete(h.bindings, token)
+		h.mu.Unlock()
+		return libraryHistoryBinding{}, e
+	}
+	return b, nil
 }
 
-// resolve reports whether a token is live, or restored, and bound to this
-// recording and segment.
+// resolve reports whether a token is live and bound to this recording and
+// segment.
 func (h *libraryHistory) resolve(ctx context.Context, id string, segment int, token string) error {
 	_, e := h.binding(ctx, id, segment, token)
 	return e
@@ -329,8 +194,7 @@ func (h *libraryHistory) resolveVisual(ctx context.Context, id string, segment i
 
 // exportPin resolves a live visual token to the export's frozen input: the
 // bound visual selection, the activity selection pinned with it and state.json
-// as read at pin time. It never refreshes a mismatched one, nor an expired one
-// that cannot be restored to exactly that input.
+// as read at pin time. It never refreshes an expired or mismatched one.
 func (h *libraryHistory) exportPin(ctx context.Context, id string, segment int, token string) (*visualExportPin, bool, error) {
 	b, e := h.binding(ctx, id, segment, token)
 	if e != nil || b.visual == nil {
@@ -342,6 +206,15 @@ func (h *libraryHistory) exportPin(ctx context.Context, id string, segment int, 
 	return &visualExportPin{sel: *b.visual, activity: b.activity, state: b.state}, true, nil
 }
 
+// visualToken reports whether a token is bound to a visual selection (every
+// live token is). It is a map lookup only, used for permit admission before
+// the request is served.
+func (h *libraryHistory) visualToken(token string) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	b, ok := h.bindings[token]
+	return ok && b.visual != nil
+}
 func (h *libraryHistory) close() {
 	_ = h.store.Close()
 	h.mu.Lock()
@@ -372,47 +245,14 @@ func historyLink(raw string, segment int, q libraryViewerQuery) string {
 	}
 	return raw
 }
-
-// errHistoryPermit is a window render that found no free permit in time.
-var errHistoryPermit = errors.New("no window permit")
-
-// admitHistory resolves a history request's token and, for a window that has to
-// be rendered, takes one of the permits that bound renders. The player fetches a
-// selected window and its neighbours together, so a render waits briefly
-// (windowWait, not the request deadline) instead of refusing at once, and then
-// answers 503 so it never holds a handler slot for long. An index and a window
-// already in the cutoff's cache take no permit. Whether the window is cached is
-// asked only of the cutoff that will serve it: a restored one starts empty.
-func (h *libraryHandler) admitHistory(ctx context.Context, route libraryRoute) (release func(), e error) {
-	release = func() {}
-	resolve := func() error { return h.history.resolve(ctx, route.id, route.number, route.token) }
-	if e = resolve(); e != nil || route.kind != "history-window" || h.history.store.windowCached(route.token, route.from) {
-		return release, e
-	}
-	wait := time.NewTimer(h.windowWait)
-	defer wait.Stop()
-	select {
-	case h.window <- struct{}{}:
-		// The cutoff may be gone after the wait.
-		return func() { <-h.window }, resolve()
-	case <-wait.C:
-	case <-ctx.Done():
-	}
-	return release, errHistoryPermit
-}
 func (h *libraryHandler) serveHistory(ctx context.Context, w http.ResponseWriter, r *http.Request, route libraryRoute) {
-	release, e := h.admitHistory(ctx, route)
-	defer release()
-	if e != nil {
-		status := http.StatusGone
-		if errors.Is(e, ErrHistoryBusy) || errors.Is(e, errHistoryPermit) {
-			status = http.StatusServiceUnavailable
-		}
-		libraryError(w, status)
+	if e := h.history.resolve(ctx, route.id, route.number, route.token); e != nil {
+		libraryError(w, http.StatusGone)
 		return
 	}
 	prefix := fmt.Sprintf("/history/%s/%d/%s/", route.id, route.number, route.token)
 	var raw []byte
+	var e error
 	if route.kind == "history-index" {
 		raw, e = h.history.store.IndexContext(ctx, route.token, prefix)
 	} else {

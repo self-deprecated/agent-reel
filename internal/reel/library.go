@@ -105,7 +105,7 @@ func newLibraryHandlerAccess(root, host string, config libraryAccessConfig, temp
 		previews.Close()
 		return nil, e
 	}
-	return &libraryHandler{sealName: firstSealName(templates), visualNow: time.Now, root: root, access: access, rootInfo: st, catalog: catalog, previews: previews, durable: durable, history: newLibraryHistory(root), handlers: make(chan struct{}, 8), downloads: make(chan struct{}, libraryDownloadsMax), window: make(chan struct{}, 2), windowWait: libraryWindowPermitWait}, nil
+	return &libraryHandler{sealName: firstSealName(templates), visualNow: time.Now, root: root, access: access, rootInfo: st, catalog: catalog, previews: previews, durable: durable, history: newLibraryHistory(), handlers: make(chan struct{}, 8), downloads: make(chan struct{}, libraryDownloadsMax), window: make(chan struct{}, 2), windowWait: libraryWindowPermitWait}, nil
 }
 func libraryHeaders(w http.ResponseWriter) {
 	// Metadata is an observation, never a snapshot: nothing may be served from a cache.
@@ -467,6 +467,27 @@ func (h *libraryHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), libraryOperationAge)
 	defer cancel()
+	// A visual cutoff renders windows from the store on first request, so a
+	// render shares the bounded window permit. The player fetches a selected
+	// window and its neighbours together, so a render waits briefly
+	// (windowWait, not the request deadline) instead of refusing at once, and
+	// then answers 503 so it never holds a handler slot for long. A window
+	// already in the cutoff's cache and index requests take no permit.
+	if route.kind == "history-window" && h.history.visualToken(route.token) && !h.history.store.windowCached(route.token, route.from) {
+		wait := time.NewTimer(h.windowWait)
+		select {
+		case h.window <- struct{}{}:
+			wait.Stop()
+			defer func() { <-h.window }()
+		case <-wait.C:
+			libraryError(w, http.StatusServiceUnavailable)
+			return
+		case <-ctx.Done():
+			wait.Stop()
+			libraryError(w, http.StatusServiceUnavailable)
+			return
+		}
+	}
 	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(libraryOperationAge))
 	if ctx.Err() != nil {
 		libraryError(w, http.StatusRequestTimeout)

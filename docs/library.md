@@ -34,10 +34,8 @@ real text, so you can select it and copy it.
 - **Live recordings** open at the live edge. Use the play-from-start link,
   or the Live toggle, to switch between watching live and scrubbing the
   history.
-- **History keeps playing** when the library restarts or a tab was left idle,
-  if the recording is finished and sealed (one `.areel` file). For any other,
-  the page says that its saved view expired and has a button to continue from
-  the same position.
+- **History expires** when the library restarts or a tab is left idle. The page
+  then says so and has a button to continue from the same position.
 - **The marks rail** on the right lists marks: yours, your agent's and
   tools'. Click one to jump there. Press `m` (or the Mark button) on a live
   recording to add one. The same marks are ticks on the timeline.

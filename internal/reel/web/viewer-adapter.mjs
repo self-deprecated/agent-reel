@@ -37,7 +37,7 @@ if (frame) {
       // The history is there, so one window failed: which way is not known here.
       if (response.ok) setStatus('Playback unavailable. The library was busy, or this part of the history is not complete or supported.', true, 'unavailable');
       if (response.status !== 410) return;
-      setStatus('This saved view has expired. The recording may have grown since.', true, 'unavailable');
+      setStatus('This saved view has expired.', true, 'unavailable');
       link.textContent = `Continue from ${label}`;
     } catch {
       setStatus('Playback stopped: the library is not answering.', true, 'unavailable');

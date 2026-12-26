@@ -264,7 +264,7 @@ func (h *libraryHandler) viewer(ctx context.Context, id string, q libraryViewerQ
 			v.HistoryURL = viewerURL(id, "history", selected, 0)
 			switch {
 			case q.Cutoff != "" && errors.Is(err, ErrHistoryUnavailable):
-				v.Status = "This saved view has expired. The recording may have grown since."
+				v.Status = "This saved view has expired."
 				v.ReopenURL, v.ReopenLabel = viewerURL(id, "history", selected, q.At), "Continue from "+libraryClock(math.Floor(q.At))
 			case errors.Is(err, ErrHistoryBusy):
 				v.Notice = "Another history cutoff is being prepared. Retry explicitly; Live is unaffected."
