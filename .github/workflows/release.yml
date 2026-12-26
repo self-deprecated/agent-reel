@@ -10,7 +10,7 @@ permissions:
 jobs:
   release:
     # macOS, because the darwin build needs cgo with the macOS SDK.
-    runs-on: macos-latest
+    runs-on: blacksmith-6vcpu-macos-26
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
