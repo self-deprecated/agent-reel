@@ -122,7 +122,7 @@ type visualHistoryCutoff struct {
 	closed bool
 	// cacheMu guards cached, so an already-rendered window is served without
 	// the render lock (or the handler's render permit). Entries are only ever
-	// added, after their file is complete and synced.
+	// added, after their file is complete.
 	cacheMu sync.Mutex
 	dir     string
 	reader  *visualstore.Reader
@@ -431,10 +431,11 @@ func (c *visualHistoryCutoff) store(path string, data []byte) (err error) {
 			_ = os.Remove(path)
 		}
 	}()
-	if _, err = f.Write(data); err != nil {
-		return err
-	}
-	return f.Sync()
+	// Not synced: nothing reads the file after a crash. Its directory is new and
+	// private to this cutoff, and only this process's memory (cached) says that
+	// a window is complete.
+	_, err = f.Write(data)
+	return err
 }
 
 func (c *visualHistoryCutoff) readCached(ctx context.Context, path string, size int64) ([]byte, error) {
@@ -472,6 +473,7 @@ func blankScreen(cols, rows int) castexport.Screen {
 type visualWindowRender struct {
 	c     *visualHistoryCutoff
 	ctx   context.Context
+	read  visualstore.ScreenFunc // this render's own: it may hold verified rows
 	cells int64
 	out   bytes.Buffer
 }
@@ -480,7 +482,7 @@ func (r *visualWindowRender) screen(v visualstore.ViewRecord) (castexport.Screen
 	if r.c.config.onScreen != nil {
 		r.c.config.onScreen()
 	}
-	s, err := r.c.reader.Screen(r.ctx, r.c.sel, v.ScreenID)
+	s, err := r.read(r.ctx, r.c.sel, v.ScreenID)
 	if err != nil {
 		return castexport.Screen{}, err
 	}
@@ -528,7 +530,7 @@ func (c *visualHistoryCutoff) renderWindow(ctx context.Context, number int) ([]b
 		c.config.onRender()
 	}
 	w := c.windows[number]
-	r := &visualWindowRender{c: c, ctx: ctx}
+	r := &visualWindowRender{c: c, ctx: ctx, read: c.reader.NearbyScreens()}
 	previous := blankScreen(c.cols, c.rows)
 	if w.hasPrev {
 		var err error

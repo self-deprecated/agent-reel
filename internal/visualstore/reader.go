@@ -34,7 +34,7 @@ type Reader struct {
 	cachedBlock storedViewBlock
 	cachedViews []viewblock.View
 	// verified holds rows Screen has already checked. Only OpenSealed sets it:
-	// a live store has none, and reads every row again.
+	// a live store has none, and reads every row again (but see NearbyScreens).
 	verified *verifiedRows
 
 	// onRowRead is a test-only probe, nil in production: it is called once for
@@ -475,6 +475,30 @@ func (r *Reader) Views(ctx context.Context, sel Selection, segment int, fromSeq 
 // part of the result: a Screen is shared between views, and the cursor belongs
 // to the ViewRecord that referenced it.
 func (r *Reader) Screen(ctx context.Context, sel Selection, screenID int64) (castexport.Screen, error) {
+	return r.screen(ctx, sel, screenID, r.verified)
+}
+
+// ScreenFunc reads one screen, as Screen does.
+type ScreenFunc func(ctx context.Context, sel Selection, screenID int64) (castexport.Screen, error)
+
+// NearbyScreens returns a Screen for one short piece of work over screens that
+// share rows, such as one history window. On a live store that function alone
+// holds the rows it has checked, within the budget of a sealed reader, so a row
+// is checked once per piece of work and again in the next: the caller must drop
+// the function when the work ends. Rows are append-only and content-addressed,
+// and every screen's hash is still checked on every call, over the hashes of
+// the rows shown. The Reader itself keeps nothing of a live store.
+func (r *Reader) NearbyScreens() ScreenFunc {
+	rows := r.verified
+	if rows == nil {
+		rows = newVerifiedRows(verifiedRowBytes)
+	}
+	return func(ctx context.Context, sel Selection, screenID int64) (castexport.Screen, error) {
+		return r.screen(ctx, sel, screenID, rows)
+	}
+}
+
+func (r *Reader) screen(ctx context.Context, sel Selection, screenID int64, verified *verifiedRows) (castexport.Screen, error) {
 	var screen castexport.Screen
 	err := r.read(ctx, func(tx *sql.Tx) error {
 		if err := verify(tx, sel); err != nil {
@@ -505,7 +529,7 @@ func (r *Reader) Screen(ctx context.Context, sel Selection, screenID int64) (cas
 				continue
 			}
 			// A verified row of another width is read again below, for its error.
-			if row, ok := r.verified.get(id); ok && len(row.cells) == screen.Cols {
+			if row, ok := verified.get(id); ok && len(row.cells) == screen.Cols {
 				cells := slices.Clone(row.cells)
 				decoded[id], byID[id] = cells, row.hash
 				screen.Cells[i], hashes[i] = cells, row.hash
@@ -533,7 +557,7 @@ func (r *Reader) Screen(ctx context.Context, sel Selection, screenID int64) (cas
 			if err != nil {
 				return fmt.Errorf("visual store screen %d row %d (id %d): %w", screenID, i, id, err)
 			}
-			r.verified.put(id, cells, hash)
+			verified.put(id, cells, hash)
 			decoded[id], byID[id] = cells, hash
 			screen.Cells[i], hashes[i] = cells, hash
 		}
