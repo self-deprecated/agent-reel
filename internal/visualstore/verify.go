@@ -295,8 +295,10 @@ type verifier struct {
 	codec   *codec
 	report  *Report
 
-	// Only the sealed verifier retains authenticated rows between passes.
-	// Hashes cost 32 bytes per row; the companion column counts cost two.
+	// rowHashes and rowCols hold what rowsPass authenticated, by row id less
+	// one, for the screen checks in the same read transaction. Hashes cost 32
+	// bytes per row; the companion column counts cost two. A zero column count
+	// marks an id rowsPass did not see.
 	rowHashes [][sha256.Size]byte
 	rowCols   []uint16
 
@@ -720,9 +722,9 @@ func isBudget(err error) bool {
 	return errors.Is(err, ErrLimit) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
 }
 
-// verifyRowHashLimit bounds the sealed verifier to about 122 MiB of hashes
-// plus 7.6 MiB of column counts.
-// Tests may lower it to exercise the original chunk-loading fallback.
+// verifyRowHashLimit bounds a verifier to about 122 MiB of hashes plus 7.6 MiB
+// of column counts. Larger stores resolve every reference from the store.
+// Tests may lower it to exercise that fallback.
 var verifyRowHashLimit int64 = 4_000_000
 
 func (v *verifier) rowsPass() error {
@@ -732,7 +734,7 @@ func (v *verifier) rowsPass() error {
 			v.rowHashes, v.rowCols = nil, nil
 		}
 	}()
-	if v.sealed && v.report.FailedItem == "" && !v.pageDamage && v.report.Counts.Rows > 0 && v.report.Counts.Rows <= verifyRowHashLimit {
+	if v.report.FailedItem == "" && !v.pageDamage && v.report.Counts.Rows > 0 && v.report.Counts.Rows <= verifyRowHashLimit {
 		v.rowHashes = make([][sha256.Size]byte, v.report.Counts.Rows)
 		v.rowCols = make([]uint16, v.report.Counts.Rows)
 	}
@@ -783,7 +785,9 @@ func (v *verifier) rowHashFor(id int64) (int, []byte, error) {
 	if err := v.b.step(); err != nil {
 		return 0, nil, err
 	}
-	if id > 0 && id <= int64(len(v.rowHashes)) {
+	// An id rowsPass did not see still goes to the store: a directory's ids can
+	// be sparse, and ids below 1 never reach the pass at all.
+	if id > 0 && id <= int64(len(v.rowHashes)) && v.rowCols[id-1] != 0 {
 		return int(v.rowCols[id-1]), v.rowHashes[id-1][:], nil
 	}
 	cols, hash, err := v.content.rowHash(v.b.ctx, v.tx, id)
