@@ -10,8 +10,9 @@ import (
 )
 
 // verifiedRowBytes is the memory one sealed reader, or one NearbyScreens of a
-// live store, may spend on verified rows, over both generations. A screen of the largest valid geometry decodes to
-// 512 KiB, so each generation holds at least one whole screen.
+// live store, may spend on verified rows, over both generations. A screen of
+// the largest valid geometry decodes to 512 KiB, so each generation holds at
+// least one whole screen.
 const verifiedRowBytes = 2 << 20
 
 // verifiedRowOverhead charges a row's hash, slice headers and map slots, so
