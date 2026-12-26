@@ -115,6 +115,7 @@ func TestLibraryAssetAdmission(t *testing.T) {
 		"host":   func(r *http.Request) { r.Host = "evil.example:43210" },
 		"remote": func(r *http.Request) { r.RemoteAddr = "192.0.2.1:123" },
 		"body":   func(r *http.Request) { r.ContentLength = 1 },
+		"range":  func(r *http.Request) { r.Header.Set("Range", "bytes=0-1") },
 		"method": func(r *http.Request) { r.Method = http.MethodPost },
 	}
 	for name, change := range mutations {

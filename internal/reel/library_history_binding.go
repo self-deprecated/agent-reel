@@ -269,7 +269,13 @@ func (h *libraryHandler) serveHistory(ctx context.Context, w http.ResponseWriter
 		libraryError(w, status)
 		return
 	}
-	raw = libraryEncode(w, r, raw)
+	if libraryWantsGzip(w, r) {
+		if body := libraryHistoryGzip(raw); body != nil {
+			w.Header().Set("Content-Encoding", "gzip")
+			raw = body
+		}
+	}
+	w.Header().Set("Content-Length", strconv.Itoa(len(raw)))
 	if r.Method != http.MethodHead {
 		_, _ = w.Write(raw)
 	}

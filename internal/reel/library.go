@@ -119,14 +119,13 @@ func libraryError(w http.ResponseWriter, status int) {
 
 // requestAllowed keeps the shared loopback peer/Host/identity admission plus
 // the request-body and canonical-path refusals; header size is the server's
-// bound. Only the fixed assets answer a Range: a browser resumes a partly
-// received one with it.
+// bound.
 func (h *libraryHandler) requestAllowed(r *http.Request) bool {
 	if !h.access.allowed(r) {
 		return false
 	}
 	exportBody := r.Method == http.MethodPost && r.URL.Path == "/exports" && r.ContentLength > 0 && r.ContentLength <= 4096
-	if r.URL.RawPath != "" || strings.Contains(r.URL.EscapedPath(), "%") || (r.URL.Path != "/" && r.URL.Path != "/exports/new" && r.URL.Path != "/api/search" && !strings.HasPrefix(r.URL.Path, "/activity/") && strings.Contains(r.RequestURI, "%")) || (r.ContentLength != 0 && !exportBody) || len(r.TransferEncoding) != 0 || len(r.Trailer) != 0 || (r.Header.Get("Range") != "" && !libraryPublicAsset(r.URL.Path)) || r.Header.Get("Expect") != "" {
+	if r.URL.RawPath != "" || strings.Contains(r.URL.EscapedPath(), "%") || (r.URL.Path != "/" && r.URL.Path != "/exports/new" && r.URL.Path != "/api/search" && !strings.HasPrefix(r.URL.Path, "/activity/") && strings.Contains(r.RequestURI, "%")) || (r.ContentLength != 0 && !exportBody) || len(r.TransferEncoding) != 0 || len(r.Trailer) != 0 || r.Header.Get("Range") != "" || r.Header.Get("Expect") != "" {
 		return false
 	}
 	return true
@@ -618,7 +617,7 @@ func (h *libraryHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/x-asciicast")
 		w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=segment-%04d-%s.cast", route.number, route.kind))
 	}
-	raw = libraryEncode(w, r, raw)
+	w.Header().Set("Content-Length", strconv.Itoa(len(raw)))
 	// Nothing is published until verification, authority rechecks and policy all
 	// succeed. The permit remains owned through Write, including a failed send.
 	_, _ = w.Write(raw)
