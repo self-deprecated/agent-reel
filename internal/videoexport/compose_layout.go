@@ -168,7 +168,8 @@ func slotZoom(m composeMeasurement, c ViewCells, rect SlotRect) (zoom, x, y floa
 // slot is preflighted in its slot (export font, glyph advance, nothing
 // cropped, text at least MinFontPx unless a draft), then the slot's render
 // input is loaded, measured and zoomed; image slots show their first image.
-func (j *composeJob) prepareLayout(i int) (ComposeChunkResult, error) {
+// check is prepareChunk's.
+func (j *composeJob) prepareLayout(i int, check bool) (ComposeChunkResult, error) {
 	c := j.req.Chunks[i]
 	chunkPres, _ := c.Presentation.normalize()
 	res := ComposeChunkResult{Layout: true, Clip: ClipRect{Width: j.req.Width, Height: j.req.Height, Scale: 1}, Dissolve: c.Dissolve, Slots: make([]ComposeSlotResult, len(c.Slots))}
@@ -187,13 +188,11 @@ func (j *composeJob) prepareLayout(i int) (ComposeChunkResult, error) {
 		sr := &res.Slots[s]
 		sr.Rect = &rect
 		spec := layoutSpec{Rect: rect, Kind: "terminal", Cfg: composeConfig{Theme: pres.Theme, Cursor: pres.Cursor, Padding: pres.Padding}}
-		load := func(url string) error {
-			specJS, err := jsonJS(spec)
-			if err != nil {
-				return err
-			}
-			return j.eval(`loadSlot(`+strconv.Itoa(s)+`,`+specJS+`,`+strconv.Quote(url)+`)`, nil)
+		call := func(url string) string {
+			specJS, _ := jsonJS(spec)
+			return `loadSlot(` + strconv.Itoa(s) + `,` + specJS + `,` + strconv.Quote(url) + `)`
 		}
+		load := func(url string) error { return j.eval(call(url), nil) }
 		if slot.Cast == nil {
 			sr.Kind, sr.Images = "image", len(slot.Images)
 			spec.Kind = "image"
@@ -207,13 +206,14 @@ func (j *composeJob) prepareLayout(i int) (ComposeChunkResult, error) {
 		if j.req.Draft || slot.View != nil {
 			judged.MinFontPx = 0
 		}
-		for _, g := range j.geoms[i][s] {
-			if err := load(`/geometry/` + strconv.Itoa(g.Cols) + `x` + strconv.Itoa(g.Rows) + `.cast`); err != nil {
-				return res, fmt.Errorf("chunk %d slot %d preflight %dx%d: official player could not load it", i+1, s+1, g.Cols, g.Rows)
-			}
-			var m Measurement
-			if err := j.eval(`measureSlot(`+strconv.Itoa(s)+`)`, &m); err != nil {
-				return res, fmt.Errorf("chunk %d slot %d preflight %dx%d: %w", i+1, s+1, g.Cols, g.Rows, err)
+		unmeasured := j.geoms[i][s]
+		if !check {
+			unmeasured, sr.Geometries = nil, j.result.Chunks[i].Slots[s].Geometries
+		}
+		for _, g := range unmeasured {
+			m, err := j.measure(call(`/geometry/`+strconv.Itoa(g.Cols)+`x`+strconv.Itoa(g.Rows)+`.cast`), `measureSlot(`+strconv.Itoa(s)+`)`, fmt.Sprintf("chunk %d slot %d preflight %dx%d", i+1, s+1, g.Cols, g.Rows))
+			if err != nil {
+				return res, err
 			}
 			got := m.Geometry
 			m.Geometry = g
@@ -233,19 +233,23 @@ func (j *composeJob) prepareLayout(i int) (ComposeChunkResult, error) {
 		if slot.View != nil && len(j.geoms[i][s]) != 1 {
 			return res, fmt.Errorf("chunk %d slot %d: a cells view needs one terminal size in the segment; it has %d", i+1, s+1, len(j.geoms[i][s]))
 		}
-		if err := load(`/slot/` + strconv.Itoa(i) + `/` + strconv.Itoa(s) + `.cast`); err != nil {
-			return res, fmt.Errorf("chunk %d slot %d: official player could not load its render input", i+1, s+1)
-		}
-		var duration float64
-		if err := j.eval(`slots[`+strconv.Itoa(s)+`].player.getDuration()`, &duration); err != nil {
-			return res, err
-		}
-		if f, _ := j.result.Rate.frameTime(c.Frames).Float64(); f > duration+0.000001 {
-			return res, fmt.Errorf("chunk %d slot %d: requested frames extend beyond its render input", i+1, s+1)
-		}
 		var m composeMeasurement
-		if err := j.eval(`measureSlot(`+strconv.Itoa(s)+`)`, &m); err != nil {
-			return res, fmt.Errorf("chunk %d slot %d: %w", i+1, s+1, err)
+		if check {
+			m.Measurement = sr.Geometries[0]
+		} else {
+			if err := load(`/slot/` + strconv.Itoa(i) + `/` + strconv.Itoa(s) + `.cast`); err != nil {
+				return res, fmt.Errorf("chunk %d slot %d: official player could not load its render input", i+1, s+1)
+			}
+			var duration float64
+			if err := j.eval(`slots[`+strconv.Itoa(s)+`].player.getDuration()`, &duration); err != nil {
+				return res, err
+			}
+			if f, _ := j.result.Rate.frameTime(c.Frames).Float64(); f > duration+0.000001 {
+				return res, fmt.Errorf("chunk %d slot %d: requested frames extend beyond its render input", i+1, s+1)
+			}
+			if err := j.eval(`measureSlot(`+strconv.Itoa(s)+`)`, &m); err != nil {
+				return res, fmt.Errorf("chunk %d slot %d: %w", i+1, s+1, err)
+			}
 		}
 		m.LineHeight = (m.Height - 2*m.BorderPx) / float64(m.Rows)
 		sr.FontPx, sr.Zoom = m.FontPx, 1
@@ -260,6 +264,9 @@ func (j *composeJob) prepareLayout(i int) (ComposeChunkResult, error) {
 			}
 			if font > 96 {
 				return res, fmt.Errorf("chunk %d slot %d: cells view text %.1f px exceeds 96 px; view more cells", i+1, s+1, font)
+			}
+			if check {
+				continue
 			}
 			v, _ := jsonJS(map[string]float64{"x": x, "y": y, "scale": zoom})
 			if err := j.eval(`setSlotView(`+strconv.Itoa(s)+`,`+v+`)`, nil); err != nil {

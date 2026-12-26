@@ -140,6 +140,9 @@ func placeMark(store *Store, id, label string, offset time.Duration) (activityRe
 		return activityResponse{}, State{}, e
 	}
 	res, e := callActivity(dir, activityRequest{Token: spec.Token, Recording: state.ID, Backend: state.Target.Backend, Instance: state.Target.Instance, Operation: "marker", Envelope: envelope})
+	if errors.Is(e, errActivityEndpoint) && settledInterruption(state) {
+		return res, state, fmt.Errorf("recording %s is interrupted; %w", shortID(id), errMarkNotLive)
+	}
 	if e != nil {
 		return res, state, fmt.Errorf("recording %s: cannot mark: %w", shortID(id), e)
 	}

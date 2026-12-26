@@ -4,12 +4,88 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/self-deprecated/agent-reel/internal/castexport"
 	"github.com/self-deprecated/agent-reel/internal/visualcapture"
 )
 
-// followInterval is how often a recording segment re-observes its target's
-// effective geometry.
+// followInterval is how often a recording segment looks for a reason to
+// re-observe its target's effective geometry, and so the shortest time between
+// two re-observations.
 const followInterval = 1500 * time.Millisecond
+
+// followFallback is the longest a segment goes without a re-observation. It
+// bounds how late any size change is followed, whatever the view shows.
+const followFallback = 5 * time.Second
+
+// followLooks is how many re-observations, one interval apart, follow the last
+// activity. More than one, because a busy server may answer with the old size
+// or not at all just after it redrew for a new one.
+const followLooks = 3
+
+// followPace decides when a segment re-observes its target: every interval
+// while the recorder's view shows activity and for followLooks after it, else
+// every fallback. A wrong guess therefore costs at most the fallback, and never
+// more queries than one per interval.
+type followPace struct {
+	activity           func() int64 // changes whenever the view did something
+	interval, fallback time.Duration
+
+	seen    int64     // activity at the latest look
+	looks   int       // re-observations since activity
+	last    time.Time // latest re-observation
+	failing bool      // it failed
+}
+
+func newFollowPace(activity func() int64, now time.Time) *followPace {
+	return &followPace{activity: activity, interval: followInterval, fallback: followFallback, seen: activity(), last: now}
+}
+
+// due reports whether to re-observe now. Activity is read first, so what
+// happens during the re-observation is noticed at the next look.
+func (p *followPace) due(now time.Time) bool {
+	if n := p.activity(); n != p.seen {
+		p.seen, p.looks = n, 0
+	}
+	wait := p.interval
+	if p.looks >= followLooks {
+		wait = p.fallback
+	}
+	// Looks are an interval apart give or take the ticker's jitter, which must
+	// not put one off to the next look.
+	if now.Sub(p.last) < wait-p.interval/2 {
+		return false
+	}
+	p.last = now
+	p.looks++
+	return true
+}
+
+// answered takes the outcome of a re-observation. One that newly fails counts as
+// activity: it may have missed a size change, so it is repeated soon.
+func (p *followPace) answered(err error) {
+	if err != nil && !p.failing {
+		p.looks = 0
+	}
+	p.failing = err != nil
+}
+
+// viewChanges is activity for a backend that repaints its views when queried,
+// where output alone proves nothing: it counts the calls that find other cells
+// or another size than the call before. A repaint that ends where it began does
+// not count, whatever it showed on the way.
+func viewChanges(view func() castexport.Screen) func() int64 {
+	var last castexport.Screen
+	var changes int64
+	return func() int64 {
+		now := view()
+		now.Cursor = last.Cursor
+		if !now.Equal(last) {
+			last = now
+			changes++
+		}
+		return changes
+	}
+}
 
 // followReasonMax bounds a persisted hold reason.
 const followReasonMax = 256

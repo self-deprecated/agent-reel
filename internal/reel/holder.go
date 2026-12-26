@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -111,10 +112,44 @@ type machine struct {
 	// links links a starting child to its AREEL_PARENT_SESSION parent and
 	// closes its parent links when it ends (link_auto.go). Nil-safe.
 	links *linkHolder
+	// activity reads the activity receiver's counters. Nil without a receiver.
+	activity func() activityAccounting
+	// idleSince and idleRows time a settled interruption (idle).
+	idleSince time.Time
+	idleRows  uint64
 }
 
+// holderIdle is how long the holder of a settled interrupted recording stays
+// after the interruption and after the last activity row it accepted: agents
+// in an ending session send their last rows once the capture is already over.
+// Commands and probes do not extend it, or a poller would keep the holder
+// forever. Tests change it.
+var holderIdle = time.Minute
+
 func (m *machine) shouldExit() bool {
-	return m.stopRequested && m.observer == nil && (m.state.Status == "stopped" || m.state.Status == "interrupted")
+	if m.observer != nil {
+		return false
+	}
+	return m.stopRequested && (m.state.Status == "stopped" || m.state.Status == "interrupted") || m.idle()
+}
+
+// idle reports that a settled interrupted recording has had nothing to do for
+// holderIdle: its state is saved, its parent links are closed and no row is
+// pending. Paused and failed recordings keep their holder, which resumes or
+// retries them.
+func (m *machine) idle() bool {
+	if m.persistErr != nil || !settledInterruption(m.state) || !m.links.closed() {
+		m.idleSince = time.Time{}
+		return false
+	}
+	var rows activityAccounting
+	if m.activity != nil {
+		rows = m.activity()
+	}
+	if m.idleSince.IsZero() || rows.Accepted != m.idleRows || rows.Pending != 0 {
+		m.idleSince, m.idleRows = time.Now(), rows.Accepted
+	}
+	return time.Since(m.idleSince) >= holderIdle
 }
 
 // say emits one notification line. Callers bound/sanitize diagnostics; seal
@@ -646,6 +681,7 @@ func holdWithActivity(root, id string, backend Backend, startActivity func(*Stor
 	m := machine{store: store, state: state, backend: backend, placement: placement, notify: holderNotify}
 	if activityErr == nil {
 		m.onResume = linkResumeHook(store.Root, activity, state)
+		m.activity = func() activityAccounting { return activity.snapshot().Accounting }
 	}
 	m.links = &linkHolder{store: store, backend: backend, id: state.ID}
 	defer m.links.wait()
@@ -662,6 +698,12 @@ func holdWithActivity(root, id string, backend Backend, startActivity func(*Stor
 			return false
 		}
 		if m.state.Status != "stopped" {
+			// A row accepted at this very moment is committed or reported
+			// failed to its sender before the process ends.
+			if activityErr == nil {
+				activity.close()
+				<-activity.finished
+			}
 			return true
 		}
 		if m.persistErr != nil {
@@ -858,6 +900,17 @@ func ensureKeeps(v State) bool {
 	return v.ID != "" && (v.Suppressed || v.Status == "recording" || v.Status == "stopped")
 }
 
+// finished reports whether an explicit start may supersede v: it stopped, or it
+// was interrupted and recover, which first proves its processes absent, has
+// sealed it since.
+func (s *Store) finished(v State) bool {
+	if v.Status == "stopped" {
+		return true
+	}
+	loc, e := s.locate(v.ID)
+	return e == nil && loc.Kind == "sealed"
+}
+
 func (s *Store) Control(ctx context.Context, t Target, command, self, binding string) (State, error) {
 	// Final sealed reads have no writer to serialize with. In particular,
 	// status/ensure must not create the library lock beside an immutable file.
@@ -901,7 +954,7 @@ func (s *Store) Control(ctx context.Context, t Target, command, self, binding st
 				return e
 			}
 		}
-		if v.ID != "" && !(v.Status == "stopped" && (command == "start" || command == "resume")) {
+		if v.ID != "" && !((command == "start" || command == "resume") && s.finished(v)) {
 			result, e = s.controlExisting(v, command)
 			return e
 		}
@@ -1028,6 +1081,9 @@ func (s *Store) controlExisting(v State, command string) (State, error) {
 	if v.Status == "stopped" {
 		return v, nil
 	}
+	if !legacy && settledInterruption(v) {
+		return settledAnswer(v, command)
+	}
 	var persistErr error
 	if markHolderLoss(&v) && !legacy {
 		if persistErr = s.save(v); persistErr != nil {
@@ -1038,6 +1094,35 @@ func (s *Store) controlExisting(v State, command string) (State, error) {
 		return v, persistErr
 	}
 	return v, errors.Join(fmt.Errorf("%s: %w", holderLossReason, err), persistErr)
+}
+
+// settledInterruption reports that v is the final state of an interrupted
+// recording: its holder recorded the interruption itself and proved every
+// segment's capture finished. Nothing leaves this state, so its holder has
+// nothing left to do. Proven holder loss never counts: it fabricates no end,
+// and keeps its own diagnostic when it follows a finished segment.
+func settledInterruption(v State) bool {
+	if v.Status != "interrupted" || !v.Suppressed || v.Pending != "" || v.Error == "" || strings.HasSuffix(v.Error, holderLossReason) || len(v.Segments) == 0 {
+		return false
+	}
+	for _, segment := range v.Segments {
+		if segment.Ended == nil {
+			return false
+		}
+	}
+	return true
+}
+
+// settledAnswer is what the holder of a settled interrupted recording answers
+// (machine.command), given from disk once that holder is proven absent.
+func settledAnswer(v State, command string) (State, error) {
+	switch command {
+	case "status", "ensure":
+		return v, nil
+	case "start", "resume":
+		return v, fmt.Errorf("recording is %s; no implicit recovery", v.Status)
+	}
+	return v, errors.New(v.Error)
 }
 
 // markHolderLoss applies the idempotent holder-loss transition in memory and

@@ -24,7 +24,9 @@ library from `--library` or the settings.
 
 Activity rows are metadata attached to a live recording: events, markers and
 labels. The recording's holder places each row on the footage clock when it
-arrives. Rows are sealed into the `.areel` file with the footage.
+arrives. Rows are sealed into the `.areel` file with the footage. When the
+recorded session ends without a stop, the holder accepts rows until a minute
+has passed without one (or until `areel recover`), then exits.
 
 ```sh
 areel activity target --json      # {"covered":true,"recording":ID,...} or a reason
@@ -125,7 +127,9 @@ Each line has an `event`:
 
 Each recording row is an `areel ls --json` row plus `health`: `recording`,
 `paused`, `interrupted`, `stalled` (it says recording, but the holder
-doesn't answer), `none` (stopped) or `unknown`. A `stale` snapshot means
+doesn't answer), `none` (stopped) or `unknown`. An interrupted recording's
+`holder` turns `unreachable` when its holder exits; its `health` stays the
+same. A `stale` snapshot means
 "no evidence". The feed never publishes paths, process IDs, terminal
 contents or activity.
 

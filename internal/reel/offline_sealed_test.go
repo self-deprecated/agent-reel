@@ -208,6 +208,38 @@ func TestSealedStart(t *testing.T) {
 	}
 }
 
+// After recover has sealed an interrupted recording, an explicit start records
+// its target again; ensure stays suppressed, and nothing starts before recover.
+func TestSealedInterruptedStart(t *testing.T) {
+	g, path := sealedControlFixture(t, true)
+	launchErr := errors.New("fixture launch reached")
+	newID := ""
+	store := &Store{Root: g.root, Launch: func(root, id string) error { newID = id; return launchErr }}
+	control := func(command string) error {
+		_, e := store.Control(context.Background(), g.state.Target, command, "", "")
+		return e
+	}
+	aside := path + ".aside"
+	if e := os.Rename(path, aside); e != nil {
+		t.Fatal(e)
+	}
+	if e := control("start"); e == nil || newID != "" {
+		t.Fatalf("started before recover: %q %v", newID, e)
+	}
+	if e := os.Rename(aside, path); e != nil {
+		t.Fatal(e)
+	}
+	if e := os.RemoveAll(g.dir); e != nil {
+		t.Fatal(e)
+	}
+	if e := control("ensure"); e != nil || newID != "" {
+		t.Fatalf("ensure: %q %v", newID, e)
+	}
+	if e := control("start"); !errors.Is(e, launchErr) || newID == "" || newID == g.id {
+		t.Fatalf("start: %q %v", newID, e)
+	}
+}
+
 func TestSealedProbe(t *testing.T) {
 	g, _ := sealedControlFixture(t, false)
 	if e := os.RemoveAll(g.dir); e != nil {

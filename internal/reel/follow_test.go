@@ -5,13 +5,17 @@ package reel
 import (
 	"context"
 	"errors"
+	"math/rand/v2"
+	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
 
 	"github.com/creack/pty"
+	"github.com/self-deprecated/agent-reel/internal/castexport"
 )
 
 // TestGeometryFollowConsider covers change detection: only a usable changed
@@ -134,7 +138,10 @@ func TestCaptureFollowResizesPTY(t *testing.T) {
 		{Geometry{600, 24}, nil},
 		{Geometry{190, 60}, nil},
 	}}
-	c.startFollow(script.observe, 5*time.Millisecond)
+	var looks atomic.Int64
+	pace := newFollowPace(func() int64 { return looks.Add(1) }, time.Now())
+	pace.interval = 5 * time.Millisecond
+	c.startFollow(script.observe, pace)
 	deadline := time.Now().Add(5 * time.Second)
 	for !script.done() {
 		if time.Now().After(deadline) {
@@ -155,6 +162,129 @@ func TestCaptureFollowResizesPTY(t *testing.T) {
 	}
 	if !nonblocking(t, master) {
 		t.Fatal("resizing switched the master to blocking mode")
+	}
+}
+
+// TestFollowPace is the pacing as timed events: the seconds at which the view
+// changed or queries failed (from, to), and the seconds at which the target is
+// re-observed. Looks come every 1.5s, by turns a little early and late like a
+// real ticker's.
+func TestFollowPace(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		changed []float64
+		failing [2]float64
+		want    []float64
+	}{
+		{"idle from the start", nil, [2]float64{},
+			[]float64{1.5, 3, 4.5, 9, 13.5, 18, 22.5, 27}},
+		{"a change is looked at next, and twice more", []float64{14}, [2]float64{},
+			[]float64{1.5, 3, 4.5, 9, 13.5, 15, 16.5, 18, 22.5, 27}},
+		{"a change just after a re-observation", []float64{13.6}, [2]float64{},
+			[]float64{1.5, 3, 4.5, 9, 13.5, 15, 16.5, 18, 22.5, 27}},
+		{"changes at every look keep the interval", []float64{1, 2, 4, 5, 7, 8, 10, 11, 13}, [2]float64{},
+			[]float64{1.5, 3, 4.5, 6, 7.5, 9, 10.5, 12, 13.5, 15, 16.5, 21, 25.5}},
+		{"a burst counts once", []float64{14, 14.1, 14.2, 14.3}, [2]float64{},
+			[]float64{1.5, 3, 4.5, 9, 13.5, 15, 16.5, 18, 22.5, 27}},
+		{"a failure is retried at the interval", nil, [2]float64{13, 14},
+			[]float64{1.5, 3, 4.5, 9, 13.5, 15, 16.5, 18, 22.5, 27}},
+		{"a lasting failure goes back to the fallback", nil, [2]float64{13, 99},
+			[]float64{1.5, 3, 4.5, 9, 13.5, 15, 16.5, 18, 22.5, 27}},
+	} {
+		start, activity := time.Unix(1000, 0), int64(7)
+		p := newFollowPace(func() int64 { return activity }, start)
+		var got []float64
+		changed := tc.changed
+		for tick := 1; tick <= 18; tick++ {
+			at := time.Duration(tick) * followInterval
+			for len(changed) > 0 && changed[0] < at.Seconds() {
+				activity, changed = activity+1, changed[1:]
+			}
+			if p.due(start.Add(at + time.Duration(tick%2*20-10)*time.Millisecond)) {
+				got = append(got, at.Seconds())
+				var err error
+				if at.Seconds() > tc.failing[0] && at.Seconds() < tc.failing[1] {
+					err = errors.New("no answer")
+				}
+				p.answered(err)
+			}
+		}
+		if !slices.Equal(got, tc.want) {
+			t.Errorf("%s: re-observed at %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}
+
+// Whatever the view does or hides, re-observations are never closer than one
+// interval (no more queries than a fixed poll) nor further apart than the
+// fallback (no size change is followed later), and an idle target costs a third
+// of a fixed poll's looks. A size change needs no evidence for that.
+func TestFollowPaceBounds(t *testing.T) {
+	const jitter = 20 * time.Millisecond
+	for seed := range uint64(200) {
+		rng := rand.New(rand.NewPCG(seed, 1))
+		start, activity := time.Unix(1000, 0), int64(0)
+		p := newFollowPace(func() int64 { return activity }, start)
+		last, looks := start, 0
+		for tick := 1; tick <= 2400; tick++ {
+			now := start.Add(time.Duration(tick)*followInterval + time.Duration(rng.Int64N(int64(jitter))))
+			if seed > 0 && rng.Uint64N(200) < seed {
+				activity++
+			}
+			if !p.due(now) {
+				continue
+			}
+			looks++
+			if gap := now.Sub(last); gap < followInterval-jitter || gap > followFallback+jitter {
+				t.Fatalf("seed %d: %s between re-observations, want %s to %s", seed, gap, followInterval, followFallback)
+			}
+			last = now
+			if seed > 100 && rng.Uint64N(3) == 0 {
+				p.answered(errors.New("no answer"))
+			} else {
+				p.answered(nil)
+			}
+		}
+		if seed == 0 && looks > 2400/3+followLooks {
+			t.Errorf("an idle hour re-observed %d times, want about a third of 2400", looks)
+		}
+	}
+}
+
+// Only what the view shows at a look counts, not what it showed in between or
+// where the cursor is.
+func TestViewChanges(t *testing.T) {
+	screen := func(cols int, text string) castexport.Screen {
+		row := make([]castexport.Cell, cols)
+		for i := range row {
+			row[i] = castexport.Cell{Char: ' ', Width: 1}
+		}
+		for i, r := range text {
+			row[i].Char = r
+		}
+		return castexport.Screen{Cols: cols, Rows: 1, Cells: [][]castexport.Cell{row}}
+	}
+	var view castexport.Screen
+	changes := viewChanges(func() castexport.Screen { return view })
+	moved := screen(9, "floating")
+	moved.Cursor.Col = 3
+	for i, step := range []struct {
+		shown []castexport.Screen
+		want  int64
+	}{
+		{nil, 0},
+		{[]castexport.Screen{screen(9, "floating")}, 1},
+		{nil, 1},
+		{[]castexport.Screen{screen(9, "below"), screen(9, "floating")}, 1},
+		{[]castexport.Screen{moved}, 1},
+		{[]castexport.Screen{screen(9, "below")}, 2},
+		{[]castexport.Screen{screen(12, "below")}, 3},
+	} {
+		for _, view = range step.shown {
+		}
+		if got := changes(); got != step.want {
+			t.Fatalf("step %d: %d changes, want %d", i, got, step.want)
+		}
 	}
 }
 

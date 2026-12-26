@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -338,6 +339,14 @@ func TestZellijObserveClientViews(t *testing.T) {
 				t.Fatal(e)
 			}
 			o, e := z.Observe(context.Background(), target)
+			// While recording, geometry decides like Observe, whatever the
+			// current size: the same new size or reason, or no resize.
+			for _, current := range []Geometry{{60, 20}, {83, 27}, {90, 45}, {70, 30}} {
+				g, ge := z.geometry(context.Background(), target, current)
+				if unchanged := ge == nil && g == current; !unchanged && (g != o.Geometry || fmt.Sprint(ge) != fmt.Sprint(e)) || unchanged && e == nil && o.Geometry != current {
+					t.Errorf("at %+v: geometry %+v %v, Observe %+v %v", current, g, ge, o.Geometry, e)
+				}
+			}
 			if tc.refusal == "" {
 				if e != nil || o.Geometry != tc.geometry || o.Clients != tc.count {
 					t.Fatalf("want admitted %d clients at %+v: %+v %v", tc.count, tc.geometry, o, e)
@@ -348,5 +357,33 @@ func TestZellijObserveClientViews(t *testing.T) {
 				t.Fatalf("want refusal %q with %d clients: %+v %v", tc.refusal, tc.count, o, e)
 			}
 		})
+	}
+}
+
+// An unchanged size costs one Zellij query (each repaints every client), a
+// changed one Observe's two.
+func TestZellijGeometryQueries(t *testing.T) {
+	root := t.TempDir()
+	z, _ := zellijStubs(t, root, 83, 27, "")
+	log := filepath.Join(root, "queries")
+	script, e := os.ReadFile(z.Executable)
+	if e != nil {
+		t.Fatal(e)
+	}
+	if e = os.WriteFile(z.Executable, []byte(strings.Replace(string(script), "\n", "\necho x >> "+shellQuote(log)+"\n", 1)), 0700); e != nil {
+		t.Fatal(e)
+	}
+	target, e := z.Resolve(context.Background(), "target")
+	if e != nil {
+		t.Fatal(e)
+	}
+	for want, current := range map[int]Geometry{1: {83, 27}, 2: {80, 24}} {
+		_ = os.Remove(log)
+		if g, e := z.geometry(context.Background(), target, current); e != nil || g != (Geometry{83, 27}) {
+			t.Fatalf("geometry %+v %v", g, e)
+		}
+		if b, _ := os.ReadFile(log); strings.Count(string(b), "x") != want {
+			t.Errorf("at %+v: %d queries, want %d", current, strings.Count(string(b), "x"), want)
+		}
 	}
 }

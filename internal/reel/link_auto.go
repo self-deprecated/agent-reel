@@ -278,6 +278,19 @@ var linkEndWait = 10 * time.Second
 
 var errLinkHolderEnded = errors.New("the recording ended before the link was made")
 
+// closed reports that end's close pass is over, or that there is no link duty.
+func (h *linkHolder) closed() bool {
+	if h == nil {
+		return true
+	}
+	select {
+	case <-h.closing: // nil, so never ready, before end
+		return true
+	default:
+		return false
+	}
+}
+
 // wait bounds the holder's exit on a running close.
 func (h *linkHolder) wait() {
 	if h == nil || h.closing == nil {

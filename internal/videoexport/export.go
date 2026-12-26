@@ -19,6 +19,7 @@ import (
 	"strconv"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/chromedp/cdproto/cdp"
@@ -540,25 +541,35 @@ func watchResources(ctx, browser context.Context, dir string, encoderPID *atomic
 			for _, p := range processes {
 				pids = append(pids, int(p.ID))
 			}
-			var total int64
-			for _, pid := range pids {
-				rss, err := processRSS(pid)
-				if errors.Is(err, os.ErrNotExist) {
-					continue
-				}
-				if err != nil {
-					return err
-				}
-				total += rss
-			}
-			if total > *peak {
-				*peak = total
-			}
-			if total > MaxRSSBytes {
-				return errors.New("video process memory budget exceeded")
+			if err := observeRSS(pids, processRSS, peak); err != nil {
+				return err
 			}
 		}
 	}
+}
+
+// observeRSS adds up the memory of pids, records the peak and refuses a total
+// over the budget. A process that has exited counts as zero, also when it does so
+// between opening its record and reading it (ESRCH).
+func observeRSS(pids []int, read func(pid int) (int64, error), peak *int64) error {
+	var total int64
+	for _, pid := range pids {
+		rss, err := read(pid)
+		if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ESRCH) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		total += rss
+	}
+	if total > *peak {
+		*peak = total
+	}
+	if total > MaxRSSBytes {
+		return errors.New("video process memory budget exceeded")
+	}
+	return nil
 }
 func jobSize(dir string) (int64, error) {
 	var bytes int64

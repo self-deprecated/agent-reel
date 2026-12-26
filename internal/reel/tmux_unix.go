@@ -18,8 +18,11 @@ import (
 )
 
 func (x *Tmux) Start(ctx context.Context, t Target, spec CaptureSpec) (Observer, error) {
-	return startRecorder(ctx, recorderSpec{Executable: x.Executable, Asciinema: x.Asciinema, Self: x.Self, Helper: x.Helper,
-		Check: x.Check, Observe: x.Observe, Env: tmuxEnv()}, t, spec)
+	return startRecorder(ctx, x.recorder(), t, spec)
+}
+func (x *Tmux) recorder() recorderSpec {
+	return recorderSpec{Executable: x.Executable, Asciinema: x.Asciinema, Self: x.Self, Helper: x.Helper,
+		Check: x.Check, Observe: x.Observe, Geometry: x.geometry, Env: tmuxEnv()}
 }
 
 // tmuxDetachGrace bounds how long a detached client may take to exit before
