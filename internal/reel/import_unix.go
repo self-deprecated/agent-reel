@@ -3,7 +3,6 @@
 package reel
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -14,6 +13,7 @@ import (
 	"strings"
 	"syscall"
 	"time"
+	"unicode"
 
 	"github.com/self-deprecated/agent-reel/internal/archive"
 	"github.com/self-deprecated/agent-reel/internal/transcript"
@@ -69,8 +69,31 @@ func (b *Import) Start(ctx context.Context, t Target, spec CaptureSpec) (Observe
 	sink.Start(fifo.Reader)
 	cmd := exec.Command(b.Self, "_import-feed", dir)
 	cmd.Env = importEnv()
-	cmd.Stderr, cmd.WaitDelay = new(bytes.Buffer), time.Second // startOwnedCapture adds it to the error
+	cmd.Stderr, cmd.WaitDelay = new(importStderr), time.Second // startOwnedCapture adds it to the error
 	return startVisualCapture(ctx, cmd, sink, fifo, Observation{Geometry: Geometry{Columns: is.Cols, Rows: is.Rows}, GeometrySupport: "fixed", Readiness: "unverified", Visibility: "unknown"}, dir)
+}
+
+// importStderr keeps the start of what an import's recorder writes to stderr and
+// drops the rest.
+type importStderr struct{ start []byte }
+
+func (s *importStderr) Write(b []byte) (int, error) {
+	s.start = append(s.start, b[:min(len(b), 2048-len(s.start))]...)
+	return len(b), nil
+}
+
+// reason is the first line that says something, at most 500 bytes of it. It can
+// quote the source, so only printable characters are kept.
+func (s *importStderr) reason() string {
+	text := strings.Map(func(r rune) rune {
+		if r == '\n' || unicode.IsPrint(r) {
+			return r
+		}
+		return -1
+	}, strings.ToValidUTF8(string(s.start), ""))
+	line, _, _ := strings.Cut(strings.TrimSpace(text), "\n")
+	line = strings.TrimPrefix(line, "areel: ")
+	return strings.ToValidUTF8(line[:min(len(line), 500)], "")
 }
 
 // importEnv is the recorder's environment without areel's own variables.
