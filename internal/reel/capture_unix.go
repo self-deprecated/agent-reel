@@ -462,6 +462,9 @@ func startOwnedCapture(ctx context.Context, cmd *exec.Cmd, sink captureSink, fif
 	}()
 	go func() {
 		err := cmd.Wait()
+		if said, ok := cmd.Stderr.(*importStderr); ok && err != nil && said.reason() != "" {
+			err = fmt.Errorf("%s: %w", said.reason(), err)
+		}
 		fifo.ProducerDone()
 		_ = master.Close()
 		<-drainDone

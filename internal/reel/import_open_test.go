@@ -76,6 +76,16 @@ func TestImportOfALogThatIsSlowToRead(t *testing.T) {
 	if v, e := store.ControlBound(live.ID, "stop"); e != nil && !strings.Contains(e.Error(), "pending") {
 		t.Fatalf("stop: %s %v", v.Status, e)
 	}
+	if e := within(t, "sealing the live import", func() error {
+		for {
+			if loc, e := store.locate(live.ID); e == nil && loc.Kind == "sealed" {
+				return nil
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+	}); e != nil {
+		t.Fatal(e)
+	}
 	for _, id := range []string{once.ID, live.ID} {
 		out, _, e := cliRun(t, "inspect", id, "--library", lib)
 		if e != nil || strings.Count(out, `marker "You"`) != 1 {
