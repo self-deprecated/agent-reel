@@ -100,7 +100,7 @@ func TestComposeLayoutPlanAndPaths(t *testing.T) {
 			t.Errorf("%s: %q %v, want %q", path, got, ok, want)
 		}
 	}
-	if got := j.layoutPaint(0, 1, 1, "[]", "null"); got != `paintLayout([0.1,null],[null,"/img/0/1/1.png"],[],null)` {
+	if got := j.layoutPaint(0, 1, "[]", "null"); got != `paintLayout([0.1,null],[null,"/img/0/1/1.png"],[],null)` {
 		t.Fatal(got)
 	}
 }

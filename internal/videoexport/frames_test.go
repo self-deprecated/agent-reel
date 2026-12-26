@@ -239,9 +239,9 @@ func TestFramesCastGeometries(t *testing.T) {
 	}
 }
 
-// castChanges marks exactly the frames an event may first show on: a wrong
-// "unchanged" would freeze the video on a stale screen.
-func TestFramesCastChanges(t *testing.T) {
+// markEvents marks exactly the frames an event may first show on: a missing mark
+// would repeat a stale screen.
+func TestFramesMarkEvents(t *testing.T) {
 	const v3, v2 = `{"version":3,"term":{"cols":80,"rows":24}}`, `{"version":2,"width":80,"height":24}`
 	for name, c := range map[string]struct {
 		cast string
@@ -264,8 +264,9 @@ func TestFramesCastChanges(t *testing.T) {
 		if err := os.WriteFile(path, []byte(c.cast), 0600); err != nil {
 			t.Fatal(err)
 		}
-		_, changed, err := castChanges(context.Background(), path, c.rate, len(c.want))
-		if err != nil {
+		changed := make([]bool, len(c.want))
+		changed[0] = true
+		if _, err := castGeometries(context.Background(), path, markEvents(changed, c.rate)); err != nil {
 			t.Fatalf("%s: %v", name, err)
 		}
 		got := ""
@@ -275,6 +276,53 @@ func TestFramesCastChanges(t *testing.T) {
 		if got != c.want {
 			t.Errorf("%s: changed %s, want %s", name, got, c.want)
 		}
+	}
+}
+
+// nextFrame repeats a picture only for a short time or after painting the end of
+// the stretch gave the same one, and otherwise paints the stretch.
+func TestFramesNextFrame(t *testing.T) {
+	for name, c := range map[string]struct {
+		changed string // one digit per frame; frame 0 always counts
+		screen  string // what a paint of each frame shows
+		rate    Rate
+		paints  []int
+		want    string // what the video shows
+	}{
+		"every frame changes":      {"1111", "abcd", Rate{10, 1}, []int{0, 1, 2, 3}, "abcd"},
+		"short repeat":             {"00001", "aaaab", Rate{10, 1}, []int{0, 4}, "aaaab"},
+		"long repeat is checked":   {"0000001", "aaaaaab", Rate{10, 1}, []int{0, 5, 6}, "aaaaaab"},
+		"a missed change":          {"0000001", "aaabbbc", Rate{10, 1}, []int{0, 5, 1, 2, 3, 4, 5, 6}, "aaabbbc"},
+		"a stale first picture":    {"010000000", "axbbbbbbb", Rate{10, 1}, []int{0, 1, 8, 2, 3, 4, 5, 6, 7, 8}, "axbbbbbbb"},
+		"every stretch is checked": {"0000001000000", "aaaaaabbbbbbc", Rate{10, 1}, []int{0, 5, 6, 12, 7, 8, 9, 10, 11, 12}, "aaaaaabbbbbbc"},
+		"1 fps checks every one":   {"000", "aab", Rate{1, 1}, []int{0, 2, 1, 2}, "aab"},
+	} {
+		changed := make([]bool, len(c.changed))
+		for k := range changed {
+			changed[k] = c.changed[k] == '1'
+		}
+		var paints []int
+		var last []byte
+		got := ""
+		for k := range changed {
+			var err error
+			last, err = nextFrame(context.Background(), changed, k, c.rate, last, func(k int) ([]byte, error) {
+				paints = append(paints, k)
+				return []byte{c.screen[k]}, nil
+			})
+			if err != nil {
+				t.Fatalf("%s: %v", name, err)
+			}
+			got += string(last)
+		}
+		if got != c.want || !reflect.DeepEqual(paints, c.paints) {
+			t.Errorf("%s: shows %s painting %v, want %s painting %v", name, got, paints, c.want, c.paints)
+		}
+	}
+	gone, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := nextFrame(gone, []bool{true, false}, 1, Rate{10, 1}, []byte("a"), nil); !errors.Is(err, context.Canceled) {
+		t.Fatalf("repeated a frame after the browser was gone: %v", err)
 	}
 }
 

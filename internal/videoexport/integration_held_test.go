@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"testing"
@@ -73,18 +74,32 @@ func decodedFrames(t *testing.T, ffmpeg, path string) string {
 	return string(out)
 }
 
-// countPaints counts painted frames until the test ends; every reports whether
-// to paint each frame instead of repeating unchanged ones.
-func countPaints(t *testing.T, every bool) *int {
+// marks names what decides which frames are painted: every frame as before, the
+// production marks, or none at all, as if every change had been missed.
+var marks = []string{"every", "production", "none"}
+
+// countPaints counts painted frames until the test ends, under the given marks.
+func countPaints(t *testing.T, mark string) *int {
 	t.Helper()
 	n := new(int)
-	paintHook, paintEvery = func(int) { *n++ }, every
-	t.Cleanup(func() { paintHook, paintEvery = nil, false })
+	paintHook = func(int) { *n++ }
+	changedHook = func(changed []bool) {
+		for k := range changed {
+			switch mark {
+			case "every":
+				changed[k] = true
+			case "none":
+				changed[k] = k == 0
+			}
+		}
+	}
+	t.Cleanup(func() { paintHook, changedHook = nil, nil })
 	return n
 }
 
 // Repeating unchanged frames must decode to exactly what painting every frame
-// decodes to, with the same frame count, timestamps and progress.
+// decodes to, with the same frame count, timestamps and progress, and so must a
+// render whose marks miss every change.
 func TestVideoFramesHeldEqualsPaintingEveryFrame(t *testing.T) {
 	r := integrationRenderer(t)
 	for _, c := range []struct {
@@ -93,10 +108,9 @@ func TestVideoFramesHeldEqualsPaintingEveryFrame(t *testing.T) {
 	}{{"h264", Rate{1, 1}}, {"h264", Rate{30, 1}}, {"h264", Rate{60, 1}}, {"prores", Rate{30000, 1001}}} {
 		t.Run(c.codec+"-"+strings.ReplaceAll(c.rate.String(), "/", "_"), func(t *testing.T) {
 			frames := int(2 * c.rate.Num / c.rate.Den)
-			var decoded [2]string
-			var paints [2]int
-			for i, every := range []bool{true, false} {
-				n := countPaints(t, every)
+			decoded, paints := map[string]string{}, map[string]int{}
+			for _, mark := range marks {
+				n := countPaints(t, mark)
 				q := frameReq(t, c.codec, c.rate, frames, mixedCast())
 				q.Chapters = []Chapter{{"All", 0, frames}}
 				next := 1
@@ -112,30 +126,30 @@ func TestVideoFramesHeldEqualsPaintingEveryFrame(t *testing.T) {
 				if next != frames+1 {
 					t.Fatalf("progress stopped at %d of %d", next-1, frames)
 				}
-				decoded[i], paints[i] = decodedFrames(t, r.config.FFmpeg, q.Output), *n
+				decoded[mark], paints[mark] = decodedFrames(t, r.config.FFmpeg, q.Output), *n
+				if decoded[mark] != decoded["every"] {
+					t.Fatalf("marking %s: decoded frames differ from painting every frame:\n%s\n%s", mark, decoded[mark], decoded["every"])
+				}
 			}
-			if decoded[0] != decoded[1] {
-				t.Fatalf("decoded frames differ from painting every frame:\n%s\n%s", decoded[0], decoded[1])
-			}
-			t.Logf("painted %d of %d frames", paints[1], paints[0])
-			if paints[0] != frames || c.rate.Num/c.rate.Den >= 29 && paints[1] > frames*3/4 {
-				t.Fatalf("painted %d of %d frames, and %d when painting every frame", paints[1], frames, paints[0])
+			t.Logf("painted %v of %d frames", paints, frames)
+			if paints["every"] != frames || paints["none"] != frames+1 || c.rate.Num/c.rate.Den >= 29 && paints["production"] > frames*3/4 {
+				t.Fatalf("painted %v of %d frames", paints, frames)
 			}
 		})
 	}
 }
 
 // An idle recording paints its first two frames (its screen at 0 is within the
-// slack of both), whatever its length.
-func TestVideoFramesIdlePaintsTwice(t *testing.T) {
+// slack of both) and, as the check, its last, whatever its length.
+func TestVideoFramesIdlePaintsThrice(t *testing.T) {
 	r := integrationRenderer(t)
-	n := countPaints(t, false)
+	n := countPaints(t, "production")
 	rate := Rate{30, 1}
 	q := frameReq(t, "h264", rate, 90, outputClockCast(rate, 90, func(int) shot { return shot{term80, 41} }))
 	if _, err := r.RenderFrames(context.Background(), q); err != nil {
 		t.Fatal(err)
 	}
-	if *n != 2 {
+	if *n != 3 {
 		t.Fatalf("painted %d frames of an idle recording", *n)
 	}
 	for _, k := range []int{0, 45, 89} {
@@ -163,8 +177,9 @@ func testImage(t *testing.T, path string, c color.Color) string {
 }
 
 // A composition that repeats unchanged frames captures byte-identical pictures
-// for every output frame: cards, fades, dissolves, key chips, a callout that
-// moves while it settles at the right edge, layouts, screenshots and videos.
+// for every output frame: cards, fades, dissolves, chapters, layouts, key chips,
+// a callout that moves while it settles at the right edge, screenshots and
+// videos. So does one whose marks miss every change where frames may repeat.
 func TestVideoComposeHeldEqualsPaintingEveryFrame(t *testing.T) {
 	r := integrationRenderer(t)
 	dir := t.TempDir()
@@ -188,35 +203,50 @@ func TestVideoComposeHeldEqualsPaintingEveryFrame(t *testing.T) {
 			{Type: "callout", Text: "a callout at the right edge that needs several paints to settle", StartFrame: 8, EndFrame: 28, Px: &PixelPoint{560, 40}},
 			{Type: "keys", Position: "bottom-right", StartFrame: 0, EndFrame: 60, Keys: []ComposeKey{{Frame: 12, Text: "g", Color: "#ff0000"}, {Frame: 41, Text: "Ctrl+C", Color: "#00ff00"}}},
 		}
+		quiet := ClipChunk(strings.NewReader(mixedCast()), 60, pres, nil)
+		quiet.Dissolve, quiet.Overlays = 4, clip.Overlays[:1]
 		return []ComposeChunk{
 			{Frames: 12, Presentation: pres, Overlays: []ComposeOverlay{{Type: "title", Text: "Intro", StartFrame: 0, EndFrame: 9}}, Fade: fade},
 			clip,
-			{Frames: 45, Presentation: pres, Dissolve: 3, Slots: []ComposeSlot{{Cast: strings.NewReader(mixedCast()), Presentation: pres, Rect: left}, {Images: []string{still}, Presentation: light, Rect: right}}},
+			quiet,
+			{Frames: 60, Presentation: pres, Dissolve: 3, Fade: fade, Slots: []ComposeSlot{{Cast: strings.NewReader(mixedCast()), Presentation: pres, Rect: left}, {Cast: strings.NewReader(mixedCast()), Presentation: light, Rect: right}}},
+			{Frames: 20, Presentation: pres, Slots: []ComposeSlot{{Cast: strings.NewReader(mixedCast()), Presentation: pres, Rect: left}, {Images: []string{still}, Presentation: light, Rect: right}}},
 			{Frames: 15, Presentation: pres, Slots: []ComposeSlot{{Images: video, Presentation: pres, Rect: left}, {Images: []string{still}, Presentation: pres, Rect: right}}},
-			{Frames: 30, Presentation: pres, Slots: []ComposeSlot{{Images: []string{still}, Presentation: pres}}},
+			{Frames: 5, Presentation: pres, Slots: []ComposeSlot{{Images: []string{still}, Presentation: pres}}},
 		}
 	}
-	var sums, decoded [2]string
-	var paints [2]int
-	for i, every := range []bool{true, false} {
-		n := countPaints(t, every)
-		out := filepath.Join(dir, fmt.Sprintf("c%d.mp4", i))
+	const frames = 12 + 60 + 60 + 60 + 20 + 15 + 5
+	sums, decoded, paints := map[string]string{}, map[string]string{}, map[string]int{}
+	for _, mark := range marks {
+		n := countPaints(t, mark)
+		if mark == "none" {
+			// Keep the marks of dissolves and of layers that never rest; the card
+			// is too short for its stretches to be checked.
+			changedHook = func(changed []bool) {
+				if slices.Contains(changed, false) && len(changed) == 60 {
+					for k := range changed {
+						changed[k] = k <= 6
+					}
+				}
+			}
+		}
+		out := filepath.Join(dir, mark+".mp4")
 		done := 0
 		res, err := r.Compose(context.Background(), ComposeRequest{Output: out, Rate: rate, Width: 640, Height: 360, Codec: "h264", Chunks: chunks(), Draft: true, Progress: func(d, _ int) { done = d }})
 		if err != nil {
 			t.Fatal(err)
 		}
-		if res.Frames != 162 || done != 162 {
+		if res.Frames != frames || done != frames {
 			t.Fatalf("%d frames, progress %d", res.Frames, done)
 		}
-		sums[i], decoded[i], paints[i] = res.FramesSHA256, decodedFrames(t, r.config.FFmpeg, out), *n
+		sums[mark], decoded[mark], paints[mark] = res.FramesSHA256, decodedFrames(t, r.config.FFmpeg, out), *n
+		if sums[mark] != sums["every"] || decoded[mark] != decoded["every"] {
+			t.Fatalf("marking %s: frames differ from painting every frame: %v", mark, sums)
+		}
 	}
-	t.Logf("painted %d of %d frames", paints[1], paints[0])
-	if sums[0] != sums[1] || decoded[0] != decoded[1] {
-		t.Fatalf("frames differ from painting every frame: %s %s", sums[0], sums[1])
-	}
-	if paints[0] != 162 || paints[1] > 110 {
-		t.Fatalf("painted %d of 162 frames, and %d when painting every frame", paints[1], paints[0])
+	t.Logf("painted %v of %d frames", paints, frames)
+	if paints["every"] != frames || paints["none"] < frames || paints["production"] > 190 {
+		t.Fatalf("painted %v of %d frames", paints, frames)
 	}
 }
 

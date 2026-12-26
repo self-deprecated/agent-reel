@@ -62,9 +62,10 @@ unchanged; both share one FFmpeg argv builder, pinned by an untagged test.
   shows the same terminal, so its PNG goes to the encoder again without a seek
   or a capture. An event counts on every frame it may first show on (1 ms either
   side, any event kind), a resize also on the next one, and a v2 cast on every
-  frame. `Compose` also needs the same overlays, fade, key chips and image files,
-  no image that may be animated, and callouts that have come to rest. The
-  encoder still receives every frame: the encoded file is the same.
+  frame. Before repeating a picture for half a second or longer, the last frame
+  of that stretch is painted too; unless both PNGs are equal, every frame of the
+  stretch is painted. `Compose` repeats frames only in chunks of terminals,
+  titles, chapters and fades. The encoder still receives every frame.
 - **Input clock.** Callers place screen changes half a frame away from every
   seek (`(k-½)·Den/Num`), so player boundary inclusivity and float rounding
   cannot change which screen a frame shows. asciicast v3 event times are

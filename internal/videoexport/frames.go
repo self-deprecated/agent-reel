@@ -1,6 +1,7 @@
 package videoexport
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -224,17 +225,17 @@ func outputAllowed(width, height int) bool {
 // Test hooks; unset in production.
 var (
 	afterFrameHook func(frame int)
-	paintHook      func(frame int) // a frame was painted and captured, not repeated
-	paintEvery     bool            // paint every frame, repeat none
+	paintHook      func(frame int)      // a frame was painted and captured, not repeated
+	changedHook    func(changed []bool) // may edit which frames count as changed
 	processHook    func(pid int)
 )
 
 // RenderFrames copies the cast privately, preflights every distinct geometry
 // in the real renderer page, then paints frame k at exactly k·Den/Num through
-// the seek/paint barrier (or repeats frame k-1 when no cast event lies between
-// them), encodes at -framerate Num/Den with chapters muxed in
-// the same encode, verifies rate/frames/duration/codec/geometry/chapters with
-// ffprobe and links the artifact into Output. Failures leave no output/staging.
+// the seek/paint barrier (or repeats frame k-1, see nextFrame), encodes at
+// -framerate Num/Den with chapters muxed in the same encode, verifies rate/
+// frames/duration/codec/geometry/chapters with ffprobe and links the artifact
+// into Output. Failures leave no output/staging.
 func (r *Renderer) RenderFrames(parent context.Context, req FrameRequest) (result FrameResult, err error) {
 	result, err = planFrames(req)
 	if err != nil {
@@ -278,7 +279,8 @@ func (r *Renderer) RenderFrames(parent context.Context, req FrameRequest) (resul
 	if n == 0 || n > MaxCastBytes {
 		return FrameResult{}, errors.New("video cast input exceeds policy or is empty")
 	}
-	geometries, changed, err := castChanges(ctx, castPath, result.Rate, req.Frames)
+	changed := make([]bool, req.Frames)
+	geometries, err := castGeometries(ctx, castPath, markEvents(changed, result.Rate))
 	if err != nil {
 		return FrameResult{}, err
 	}
@@ -342,27 +344,27 @@ func (r *Renderer) RenderFrames(parent context.Context, req FrameRequest) (resul
 	if processHook != nil {
 		processHook(encoder.Process.Pid)
 	}
-	// png is the last painted frame. A frame that shows the same terminal state
-	// hands it to the encoder again instead of painting and capturing it anew.
-	var png []byte
-	for k := 0; k < result.Frames; k++ {
-		if changed[k] || paintEvery {
-			err = chromedp.Run(p.browser, chromedp.Evaluate(`paintAt(`+result.Rate.seekSeconds(k)+`)`, nil, func(q *runtime.EvaluateParams) *runtime.EvaluateParams { return q.WithAwaitPromise(true) }), chromedp.ActionFunc(func(ctx context.Context) error {
-				var e error
-				png, e = page.CaptureScreenshot().WithFormat(page.CaptureScreenshotFormatPng).WithClip(&page.Viewport{X: 0, Y: 0, Width: float64(req.Width), Height: float64(req.Height), Scale: 1}).Do(ctx)
-				return e
-			}))
-			if err == nil && paintHook != nil {
-				paintHook(k)
-			}
-		} else {
-			err = p.browser.Err() // canceled, or the browser is gone
-		}
+	paint := func(k int) (png []byte, err error) {
+		err = chromedp.Run(p.browser, chromedp.Evaluate(`paintAt(`+result.Rate.seekSeconds(k)+`)`, nil, func(q *runtime.EvaluateParams) *runtime.EvaluateParams { return q.WithAwaitPromise(true) }), chromedp.ActionFunc(func(ctx context.Context) error {
+			var e error
+			png, e = page.CaptureScreenshot().WithFormat(page.CaptureScreenshotFormatPng).WithClip(&page.Viewport{X: 0, Y: 0, Width: float64(req.Width), Height: float64(req.Height), Scale: 1}).Do(ctx)
+			return e
+		}))
 		if err != nil {
-			return FrameResult{}, fmt.Errorf("video painted frame %d: %w", k, err)
+			return nil, fmt.Errorf("video painted frame %d: %w", k, err)
 		}
 		if len(png) > 16<<20 {
-			return FrameResult{}, errors.New("video screenshot exceeds frame bound")
+			return nil, errors.New("video screenshot exceeds frame bound")
+		}
+		if paintHook != nil {
+			paintHook(k)
+		}
+		return png, nil
+	}
+	var png []byte
+	for k := 0; k < result.Frames; k++ {
+		if png, err = nextFrame(p.browser, changed, k, result.Rate, png, paint); err != nil {
+			return FrameResult{}, err
 		}
 		if err = writeFrame(ctx, input, png); err != nil {
 			return FrameResult{}, err
@@ -418,6 +420,45 @@ func (r *Renderer) RenderFrames(parent context.Context, req FrameRequest) (resul
 		return FrameResult{}, fmt.Errorf("publish video: %w", err)
 	}
 	return result, nil
+}
+
+// heldUnchecked is how long, in seconds, a picture may repeat without a check.
+const heldUnchecked = 0.5
+
+// nextFrame returns the picture of frame k: painted when changed marks it, else
+// last, the picture of frame k-1. The marks are not trusted for long: before a
+// stretch of unmarked frames lasting heldUnchecked or more repeats last, its
+// final frame is painted too, and unless that gives the same bytes the whole
+// stretch is marked and painted frame by frame.
+func nextFrame(browser context.Context, changed []bool, k int, rate Rate, last []byte, paint func(k int) ([]byte, error)) ([]byte, error) {
+	if k == 0 {
+		changed[0] = true
+		if changedHook != nil {
+			changedHook(changed)
+		}
+	}
+	if !changed[k] && changed[k-1] {
+		end := k + 1
+		for end < len(changed) && !changed[end] {
+			end++
+		}
+		if float64(int64(end-k)*rate.Den) >= heldUnchecked*float64(rate.Num) {
+			final, err := paint(end - 1)
+			if err != nil {
+				return nil, err
+			}
+			for i := k; i < end && !bytes.Equal(final, last); i++ {
+				changed[i] = true
+			}
+		}
+	}
+	if changed[k] {
+		return paint(k)
+	}
+	if err := browser.Err(); err != nil { // canceled, or the browser is gone
+		return nil, fmt.Errorf("video repeated frame %d: %w", k, err)
+	}
+	return last, nil
 }
 
 // writeFrame hands one PNG to the encoder. A cancellation kills the encoder, so

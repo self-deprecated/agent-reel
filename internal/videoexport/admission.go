@@ -55,28 +55,24 @@ func castGeometries(ctx context.Context, path string, event func(at float64, kin
 // frame at 60 fps, where render inputs place their events.
 const changeSlack = 0.001
 
-// castChanges is castGeometries that also reports which of the first frames
-// output frames may show another terminal state than the frame before: those
-// with any event, whatever its kind, between the two instants. An unmarked
+// markEvents returns a castGeometries observer that marks in changed every
+// output frame an event, whatever its kind, may first show on. An unmarked
 // frame seeks past no event, so the player has nothing new to paint.
-func castChanges(ctx context.Context, path string, rate Rate, frames int) ([]Geometry, []bool, error) {
-	changed := make([]bool, frames)
-	changed[0] = true
+func markEvents(changed []bool, rate Rate) func(at float64, kind string) {
 	fps := float64(rate.Num) / float64(rate.Den)
-	geometries, err := castGeometries(ctx, path, func(at float64, kind string) {
+	return func(at float64, kind string) {
 		// An event is first visible on the first frame k with k/fps >= at.
 		first, last := math.Ceil((at-changeSlack)*fps), math.Ceil((at+changeSlack)*fps)
 		switch {
 		case at < 0:
-			first, last = 0, float64(frames)
+			first, last = 0, float64(len(changed))
 		case kind == "r":
 			last++ // the player refits to a new size asynchronously
 		}
-		for k := max(first, 0); k <= last && k < float64(frames); k++ {
+		for k := max(first, 0); k <= last && k < float64(len(changed)); k++ {
 			changed[int(k)] = true
 		}
-	})
-	return geometries, changed, err
+	}
 }
 
 // scanCast is admitCast's policy; geometry, when non-nil, observes the admitted
