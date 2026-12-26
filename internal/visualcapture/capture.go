@@ -83,7 +83,6 @@ type writer interface {
 	Fidelity(f visualstore.FidelityRecord) error
 	Commit(cutoff visualtime.Cutoff) error
 	Complete(cutoff visualtime.Cutoff) error
-	Stalled(now time.Time, stallAge time.Duration) error
 	Stats() visualstore.Stats
 	Close() error
 }
@@ -537,14 +536,20 @@ func (c *Capture) Start(input io.ReadCloser) {
 	}()
 }
 
-// watchdog looks twenty times per StallAge, and once more exactly when a stall
-// comes of age. Work is timed from the first look that finds it pending, so a
-// stall is never declared early and at most one look late.
+// stallLooks is how many times per StallAge the watchdog looks: every 750 ms by
+// default.
+const stallLooks = 20
+
+// watchdog declares a stall once more than stallLooks looks in a row found
+// pending work and no commit, so never early and at most one look late. It
+// counts looks and never compares clocks: a process that was not running
+// (stopped, a paused VM, starved by swapping) could not commit either, and
+// however long that took it wakes to a single look, so its pipeline still gets
+// the time to catch up.
 func (c *Capture) watchdog(queued func() int) {
-	look := c.limits.StallAge / 20
-	timer := time.NewTimer(look)
-	defer timer.Stop()
-	last, idle := time.Now(), true
+	ticker := time.NewTicker(c.limits.StallAge / stallLooks)
+	defer ticker.Stop()
+	looks := 0
 	commits := c.commits.Load()
 	for {
 		select {
@@ -552,15 +557,16 @@ func (c *Capture) watchdog(queued func() int) {
 			return
 		case <-c.failed:
 			return
-		case <-timer.C:
+		case <-ticker.C:
 			n := c.commits.Load()
-			wasIdle := idle
-			idle = !c.working.Load() && !c.buffered.Load() && queued() == 0
-			if n != commits || idle || wasIdle {
-				last, commits = time.Now(), n
+			idle := !c.working.Load() && !c.buffered.Load() && queued() == 0
+			if n != commits || idle {
+				looks, commits = 0, n
 			}
-			left := c.limits.StallAge - time.Since(last)
-			if left <= 0 {
+			if idle {
+				continue
+			}
+			if looks++; looks > stallLooks {
 				if c.interpreting.Load() {
 					// Storage is not what stalled: the helper has not answered.
 					c.fail(helperFailure(fmt.Errorf("no readout within %s", c.limits.StallAge)))
@@ -569,7 +575,6 @@ func (c *Capture) watchdog(queued func() int) {
 				}
 				return
 			}
-			timer.Reset(min(look, left))
 		}
 	}
 }
@@ -644,13 +649,11 @@ func (c *Capture) run(queue <-chan block) error {
 
 // flushDue commits on the ticker when there are pending records or the
 // interpreted source ran ahead of the acknowledged prefix. A quiet segment
-// commits nothing.
+// commits nothing. Pending work is committed however old it is: while this
+// goroutine runs nothing is stuck, and the watchdog declares it when it does not.
 func (c *Capture) flushDue() error {
 	if !c.began || c.exited {
 		return nil
-	}
-	if err := c.store.Stalled(time.Now(), c.limits.StallAge); err != nil {
-		return err
 	}
 	c.mu.Lock()
 	advanced := c.clock.Source() != c.clock.Snapshot().Source
