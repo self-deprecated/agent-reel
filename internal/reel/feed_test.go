@@ -1374,6 +1374,38 @@ func TestFeedIdleCacheHitsAndInvalidation(t *testing.T) {
 	}
 }
 
+// A clock set back since a row or the link grouping was cached makes both read
+// again. The production clock must not carry a monotonic reading: comparisons
+// would use it and never notice.
+func TestFeedIdleCacheNoticesClockSetBack(t *testing.T) {
+	store := testStore(t)
+	listSecretState(t, store, listTarget("idle"), "paused")
+	if err := os.Mkdir(filepath.Join(store.Root, links.Dir), 0700); err != nil {
+		t.Fatal(err)
+	}
+	s, err := newFeedService(store.Root, feedRuntime(t), feedLimitsFast(), newFeedClock().now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := s.cache
+	if now := c.now(); now != now.Round(0) || time.Since(now).Abs() > time.Minute {
+		t.Fatalf("not a plain wall clock: %s", now)
+	}
+	c.grace = 0
+	check := func(step string, misses, linkMisses int64) {
+		t.Helper()
+		feedRefresh(t, s)
+		if c.misses.Load() != misses || c.linkMisses.Load() != linkMisses {
+			t.Fatalf("%s: %d row and %d link reads, want %d and %d", step, c.misses.Load(), c.linkMisses.Load(), misses, linkMisses)
+		}
+	}
+	check("first", 1, 1)
+	check("unchanged", 1, 1)
+	c.wallNow = func() time.Time { return time.Now().Round(0).Add(-time.Hour) }
+	check("clock set back", 2, 2)
+	check("unchanged after it", 2, 2)
+}
+
 func TestFeedIdleCacheRacyWindowPreventsStaleInPlaceWrite(t *testing.T) {
 	store := testStore(t)
 	runtime := feedRuntime(t)
