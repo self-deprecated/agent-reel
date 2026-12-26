@@ -33,6 +33,9 @@ type Reader struct {
 	blockMu     sync.Mutex
 	cachedBlock storedViewBlock
 	cachedViews []viewblock.View
+	// authentic holds the blocks a sealed reader last authenticated, newest
+	// first, also under blockMu. A live store has none.
+	authentic []*authenticBlock
 	// verified holds rows Screen has already checked. Only OpenSealed sets it:
 	// a live store has none, and reads every row again.
 	verified *verifiedRows
@@ -216,6 +219,7 @@ func (r *Reader) ViewAt(ctx context.Context, sel Selection, segment int, at visu
 			return ErrNoView
 		}
 		record = views[i]
+		record.ScreenHash = bytes.Clone(record.ScreenHash)
 		record.HoldEnd, err = holdEnd(tx, sel, block, views, i)
 		return err
 	})
@@ -241,10 +245,20 @@ func scanViewBlock(row interface{ Scan(...any) error }, segment int) (storedView
 	return b, err
 }
 
+// same reports an equal header and payload; the chain is compared apart.
+func (b storedViewBlock) same(o storedViewBlock) bool {
+	return b.first == o.first && b.last == o.last && b.segment == o.segment && b.line == o.line && b.at == o.at && bytes.Equal(b.payload, o.payload)
+}
+
 // decodeViewBlock authenticates the complete block before returning any view.
 // Cache only the payload expansion here. Directory heads and the preceding
 // chain are read anew in this transaction; sealed heads use the immutable
-// content cache. The complete chain is recomputed on every call.
+// content cache. The complete chain is recomputed on every call, except when a
+// sealed reader finds that everything it is computed from (the block's header
+// and payload, the preceding chain and every screen head, all obtained anew as
+// above) and the stored chain are byte for byte what it last computed that same
+// chain from (see authenticBlock). The records may then be shared: they, and
+// their hashes, must not be modified or handed to a caller of the Reader.
 //
 // prevChain is the chain of view b.first-1. When it is nil the block ending
 // there is looked up; a caller passes it only when it has just authenticated
@@ -255,19 +269,14 @@ func (r *Reader) decodeViewBlock(tx *sql.Tx, b storedViewBlock, prevChain []byte
 	if b.first < 1 || b.last < b.first || b.last-b.first >= viewblock.MaxViews {
 		return fail(fmt.Errorf("invalid sequence range %d..%d", b.first, b.last))
 	}
-	r.blockMu.Lock()
-	c := r.cachedBlock
-	views := r.cachedViews
-	if views == nil || c.first != b.first || c.last != b.last || c.segment != b.segment || c.line != b.line || c.at != b.at || !bytes.Equal(c.payload, b.payload) {
-		var err error
-		views, err = viewblock.Decode(viewblock.Ref{FirstSeq: b.first, Count: int(b.last - b.first + 1), Segment: b.segment, FirstLine: b.line, FirstAtNs: b.at}, b.payload)
-		if err != nil {
-			r.blockMu.Unlock()
+	known := r.findAuthentic(b)
+	var views []viewblock.View
+	var err error
+	if known == nil {
+		if views, err = r.expandViewBlock(b); err != nil {
 			return fail(err)
 		}
-		r.cachedBlock, r.cachedViews = b, views
 	}
-	r.blockMu.Unlock()
 	chain := chainSeed
 	switch {
 	case b.first == 1:
@@ -281,6 +290,15 @@ func (r *Reader) decodeViewBlock(tx *sql.Tx, b storedViewBlock, prevChain []byte
 	if len(chain) != sha256.Size || len(b.chain) != sha256.Size {
 		return fail(fmt.Errorf("invalid chain length"))
 	}
+	if known != nil {
+		if r.stillAuthentic(tx, known, chain) {
+			return known.views, nil
+		}
+		if views, err = r.expandViewBlock(b); err != nil {
+			return fail(err)
+		}
+	}
+	preceding := chain
 	ids := make([]any, 0)
 	seen := make(map[int64]bool)
 	for _, v := range views {
@@ -309,7 +327,24 @@ func (r *Reader) decodeViewBlock(tx *sql.Tx, b storedViewBlock, prevChain []byte
 	if !bytes.Equal(chain, b.chain) {
 		return fail(fmt.Errorf("view %d recomputed chain does not match last_chain", b.last))
 	}
+	r.keepAuthentic(b, preceding, screens, out)
 	return out, nil
+}
+
+// expandViewBlock decodes a block's payload, or returns the last expansion of
+// the same header and payload.
+func (r *Reader) expandViewBlock(b storedViewBlock) ([]viewblock.View, error) {
+	r.blockMu.Lock()
+	defer r.blockMu.Unlock()
+	if r.cachedViews != nil && r.cachedBlock.same(b) {
+		return r.cachedViews, nil
+	}
+	views, err := viewblock.Decode(viewblock.Ref{FirstSeq: b.first, Count: int(b.last - b.first + 1), Segment: b.segment, FirstLine: b.line, FirstAtNs: b.at}, b.payload)
+	if err != nil {
+		return nil, err
+	}
+	r.cachedBlock, r.cachedViews = b, views
+	return views, nil
 }
 
 // holdEndSQL seeks the next global block through the primary key. Filtering by
@@ -442,6 +477,7 @@ func (r *Reader) Views(ctx context.Context, sel Selection, segment int, fromSeq 
 					}
 					v.HoldEnd = holdAfter(sel, b, v, nextErr == nil, next.segment, visualtime.Time(next.at))
 				}
+				v.ScreenHash = bytes.Clone(v.ScreenHash)
 				out = append(out, v)
 				if len(out) == n {
 					return nil
