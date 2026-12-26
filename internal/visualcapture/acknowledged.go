@@ -100,6 +100,15 @@ func (a Acknowledged) Expectation() *visualstore.Expectation {
 // directory is fsynced. A crash leaves either the old record or the new one,
 // never a torn one. The file is 0600.
 func WriteAcknowledged(path string, a Acknowledged) error {
+	if err := replaceAcknowledged(path, a); err != nil {
+		return err
+	}
+	return syncDir(filepath.Dir(path))
+}
+
+// replaceAcknowledged is WriteAcknowledged without the final directory sync,
+// for a caller that syncs the directory itself.
+func replaceAcknowledged(path string, a Acknowledged) error {
 	if err := a.validate(); err != nil {
 		return err
 	}
@@ -146,7 +155,7 @@ func WriteAcknowledged(path string, a Acknowledged) error {
 		return err
 	}
 	ok = true
-	return syncDir(dir)
+	return nil
 }
 
 func syncDir(path string) error {

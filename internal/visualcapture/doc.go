@@ -11,7 +11,8 @@
 // accepted records (more while the source outruns the commits, see batchDue),
 // and immediately at the segment's first line and its exit.
 // A watchdog goroutine raises a backlog storage failure when pending work sees
-// no commit for StallAge.
+// no commit for StallAge. Time in which the whole process was not running does
+// not count: a frozen capture goes on when it wakes.
 //
 // Every batch follows one order: Prepare, Store.Commit, read the committed
 // progress back, write the acknowledged record (fsynced), Clock.Acknowledge,

@@ -71,13 +71,19 @@ var (
 		"journal_mode(WAL)",
 		"journal_size_limit(16777216)",
 	}
-	// createPragmas stamp the format identity. Every later open verifies them
-	// rather than rewriting them.
+	// createPragmas turn the new, empty database file into a WAL database, in
+	// this order. The conversion always uses a rollback journal; kept in memory
+	// it costs one sync of the database file instead of four. That journal could
+	// only restore the empty file, which a later open refuses just the same.
 	createPragmas = []string{
-		"application_id(" + strconv.Itoa(ApplicationID) + ")",
-		"user_version(" + strconv.Itoa(UserVersion) + ")",
+		"journal_mode(MEMORY)",
+		"journal_mode(WAL)",
 	}
 )
+
+// identitySQL stamps the format identity, in the transaction that creates the
+// schema. Every later open verifies it rather than rewriting it.
+var identitySQL = "PRAGMA application_id(" + strconv.Itoa(ApplicationID) + "); PRAGMA user_version(" + strconv.Itoa(UserVersion) + ");"
 
 type openMode int
 
@@ -92,9 +98,9 @@ func dsn(path string, mode openMode) string {
 	pragmas := append([]string(nil), sharedPragmas...)
 	switch mode {
 	case modeCreate:
+		// openDatabase runs createPragmas itself: the driver sorts these.
 		q.Set("_txlock", "immediate")
-		pragmas = append(pragmas, writerPragmas...)
-		pragmas = append(pragmas, createPragmas...)
+		pragmas = append(pragmas, "journal_size_limit(16777216)")
 	case modeWrite:
 		q.Set("_txlock", "immediate")
 		pragmas = append(pragmas, writerPragmas...)
@@ -125,6 +131,14 @@ func openDatabase(path string, mode openMode) (*sql.DB, error) {
 	if err := db.Ping(); err != nil {
 		_ = db.Close()
 		return nil, err
+	}
+	if mode == modeCreate {
+		for _, p := range createPragmas {
+			if _, err := db.Exec("PRAGMA " + p); err != nil {
+				_ = db.Close()
+				return nil, err
+			}
+		}
 	}
 	return db, nil
 }

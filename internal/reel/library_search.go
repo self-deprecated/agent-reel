@@ -105,7 +105,7 @@ func (h *libraryHandler) serveSearch(ctx context.Context, w http.ResponseWriter,
 		libraryError(w, http.StatusServiceUnavailable)
 		return
 	}
-	report, err := searchLibrary(ctx, h.root, q.recording, textindex.Query{Text: q.text, Fuzzy: q.fuzzy, Limit: q.limit}, indexer.policy)
+	report, err := searchLibraryCached(ctx, h.root, q.recording, textindex.Query{Text: q.text, Fuzzy: q.fuzzy, Limit: q.limit}, indexer.policy, indexer.keys)
 	if err != nil || ctx.Err() != nil {
 		libraryError(w, http.StatusUnprocessableEntity)
 		return

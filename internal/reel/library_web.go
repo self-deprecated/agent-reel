@@ -64,7 +64,8 @@ func libraryAssetTag(file string, raw []byte) string {
 // response (no-store), assets are cacheable with revalidation: a strong ETag
 // of the embedded bytes and Cache-Control no-cache, so a browser keeps the
 // ~700 KB player and font and a revalidation answers 304 without a body,
-// while a new binary's assets are still picked up at once.
+// while a new binary's assets are still picked up at once. The gzip form is a
+// representation of its own, with its own ETag.
 func serveLibraryAsset(w http.ResponseWriter, r *http.Request) {
 	spec := libraryAssets[r.URL.Path]
 	raw, e := libraryWeb.ReadFile(spec.file)
@@ -73,6 +74,12 @@ func serveLibraryAsset(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	tag := libraryAssetTag(spec.file, raw)
+	encoded := false
+	if libraryWantsGzip(w, r) {
+		if body := libraryAssetGzip(spec.file, raw); body != nil {
+			raw, encoded, tag = body, true, strings.TrimSuffix(tag, `"`)+`-gzip"`
+		}
+	}
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("ETag", tag)
 	w.Header().Set("Content-Type", spec.mime)
@@ -80,6 +87,9 @@ func serveLibraryAsset(w http.ResponseWriter, r *http.Request) {
 		w.Header().Del("Content-Type")
 		w.WriteHeader(http.StatusNotModified)
 		return
+	}
+	if encoded {
+		w.Header().Set("Content-Encoding", "gzip")
 	}
 	w.Header().Set("Content-Length", strconv.Itoa(len(raw)))
 	if r.Method != http.MethodHead {

@@ -59,7 +59,7 @@ func textIndexCLI(args []string, out, errOut io.Writer) error {
 	var ids []string
 	var reports []indexReport
 	if *all {
-		sealed, live, failed, e := librarySealedIDs(ctx, root)
+		sealed, live, failed, e := librarySealedIDs(ctx, root, newLibraryGuard(ctx), nil)
 		if e != nil {
 			return e
 		}

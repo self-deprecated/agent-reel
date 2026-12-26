@@ -96,6 +96,39 @@ type matcher struct {
 	group int
 	// check, when set, must accept the masked text.
 	check func(string) bool
+	// need lists folded literals (fold) of which every match of re contains
+	// at least one, so rows without any skip re. Proving that a row holds no
+	// secret this way is far cheaper than running re. TestNeedIsProven checks
+	// each list against its regexp for every possible text. Empty (always so
+	// for pattern rules) means re runs on every row.
+	need []string
+}
+
+// row is one row's text and, once a filter asks, its folded form. The regexps
+// and the filter both read it, so they cannot see different texts.
+type row struct{ text, folded string }
+
+// hasAny reports whether the folded text contains one of lits.
+func (r *row) hasAny(lits []string) bool {
+	if r.folded == "" {
+		r.folded = fold(r.text)
+	}
+	return slices.ContainsFunc(lits, func(lit string) bool { return strings.Contains(r.folded, lit) })
+}
+
+// fold maps text to one case, rune by rune, so that whatever (?i) treats as
+// the same ASCII letter becomes the same byte. ToLower takes U+212A (Kelvin
+// sign) to k; U+017F (long s) is lower case already and needs its own step.
+func fold(s string) string {
+	return strings.ReplaceAll(strings.ToLower(s), "\u017f", "s")
+}
+
+// find returns re's matches in r (FindAllStringSubmatchIndex).
+func (m matcher) find(r *row) [][]int {
+	if len(m.need) > 0 && !r.hasAny(m.need) {
+		return nil
+	}
+	return m.re.FindAllStringSubmatchIndex(r.text, -1)
 }
 
 type compiled struct {
@@ -283,9 +316,10 @@ func (s *Set) Find(text string) ([]Span, []int) {
 		}
 		return offsets[b]
 	}
+	r := &row{text: text}
 	for i, c := range s.rules {
 		for _, m := range c.matchers {
-			for _, loc := range m.re.FindAllStringSubmatchIndex(text, -1) {
+			for _, loc := range m.find(r) {
 				a, b := loc[0], loc[1]
 				if m.group > 0 {
 					a, b = loc[2*m.group], loc[2*m.group+1]
@@ -371,9 +405,9 @@ func presetReplace(name string) string {
 	return Mask
 }
 
-func must(expr string, check func(string) bool) matcher {
+func must(expr string, check func(string) bool, need ...string) matcher {
 	re := regexp.MustCompile(expr)
-	return matcher{re: re, group: re.SubexpIndex(SecretGroup), check: check}
+	return matcher{re: re, group: re.SubexpIndex(SecretGroup), check: check, need: need}
 }
 
 // Secrets preset building blocks. A keyword is a whole word of the key: it
@@ -398,65 +432,65 @@ const (
 var presetMatchers = map[string][]matcher{
 	PresetSecrets: {
 		// OpenAI / Anthropic style keys: sk-…, sk-proj-…, sk-ant-api03-….
-		must(`\bsk-[A-Za-z0-9_-]{20,}`, nil),
+		must(`\bsk-[A-Za-z0-9_-]{20,}`, nil, "sk-"),
 		// Stripe-style live/test keys.
-		must(`\b[rs]k_(?:live|test)_[A-Za-z0-9]{16,}`, nil),
+		must(`\b[rs]k_(?:live|test)_[A-Za-z0-9]{16,}`, nil, "k_live_", "k_test_"),
 		// GitHub and GitLab tokens.
-		must(`\bgh[pousr]_[A-Za-z0-9]{36,}`, nil),
-		must(`\bgithub_pat_[A-Za-z0-9_]{22,}`, nil),
-		must(`\bglpat-[A-Za-z0-9_-]{20,}`, nil),
+		must(`\bgh[pousr]_[A-Za-z0-9]{36,}`, nil, "gho_", "ghp_", "ghr_", "ghs_", "ghu_"),
+		must(`\bgithub_pat_[A-Za-z0-9_]{22,}`, nil, "github_pat_"),
+		must(`\bglpat-[A-Za-z0-9_-]{20,}`, nil, "glpat-"),
 		// AWS access key IDs.
-		must(`\b(?:AKIA|ASIA)[0-9A-Z]{16}\b`, nil),
+		must(`\b(?:AKIA|ASIA)[0-9A-Z]{16}\b`, nil, "akia", "asia"),
 		// Slack tokens (xoxb-…, xapp-1-…).
-		must(`\bxox[abposre]-[A-Za-z0-9-]{10,}`, nil),
-		must(`\bxapp-[0-9]+-[A-Za-z0-9-]{10,}`, nil),
+		must(`\bxox[abposre]-[A-Za-z0-9-]{10,}`, nil, "xox"),
+		must(`\bxapp-[0-9]+-[A-Za-z0-9-]{10,}`, nil, "xapp-"),
 		// Google API keys, npm and PyPI tokens.
-		must(`\bAIza[0-9A-Za-z_-]{35}`, nil),
-		must(`\bnpm_[A-Za-z0-9]{36}`, nil),
-		must(`\bpypi-[A-Za-z0-9_-]{32,}`, nil),
+		must(`\bAIza[0-9A-Za-z_-]{35}`, nil, "aiza"),
+		must(`\bnpm_[A-Za-z0-9]{36}`, nil, "npm_"),
+		must(`\bpypi-[A-Za-z0-9_-]{32,}`, nil, "pypi-"),
 		// JSON Web Tokens.
-		must(`\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}`, nil),
+		must(`\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}`, nil, ".eyj"),
 		// Authorization: Bearer <token> / Basic <base64 user:password>.
-		must(`(?i)\bbearer\s+(?P<secret>[A-Za-z0-9._~+/-]{16,}=*)`, nil),
-		must(`(?i)\bbasic\s+(?P<secret>[A-Za-z0-9+/]{8,}={0,2})`, base64Credential),
+		must(`(?i)\bbearer\s+(?P<secret>[A-Za-z0-9._~+/-]{16,}=*)`, nil, "bearer"),
+		must(`(?i)\bbasic\s+(?P<secret>[A-Za-z0-9+/]{8,}={0,2})`, base64Credential, "basic"),
 		// Credentials in URLs: scheme://user:password@host.
-		must(`://[^/\s:@]*:(?P<secret>[^@\s/]{4,})@`, nil),
+		must(`://[^/\s:@]*:(?P<secret>[^@\s/]{4,})@`, nil, "://"),
 		// PEM block bodies, line by line: a row that is one long base64 run,
 		// or a block's short last line ending in = padding (AwEAAQ==).
 		must(`^\s*(?P<secret>[A-Za-z0-9+/]{40,}={0,2})\s*$`, mixedBase64),
-		must(`^\s*(?P<secret>[A-Za-z0-9+/]{2,38}={1,2})\s*$`, pemTail),
+		must(`^\s*(?P<secret>[A-Za-z0-9+/]{2,38}={1,2})\s*$`, pemTail, "="),
 		// key=value / key: value and --flag VALUE / --flag=VALUE: a
 		// high-entropy credential value, or any real password.
-		must(`(?i)(?:^|[^A-Za-z])(?:`+secretKeywords+`)`+keySeparator+secretValue, highEntropy),
-		must(secretCamel+keySeparator+secretValue, highEntropy),
-		must(secretPascal+keySeparator+secretValue, highEntropy),
-		must(`(?i)(?:^|\s)--(?:[a-z0-9]+-)*(?:api-?key|access-key|secret|token|key)(?:=|\s+)`+secretValue, highEntropy),
-		must(`(?i)(?:^|[^A-Za-z])(?:`+passwordKeywords+`)`+keySeparator+passwordValue, passwordLike),
-		must(passwordCamel+keySeparator+passwordValue, passwordLike),
+		must(`(?i)(?:^|[^A-Za-z])(?:`+secretKeywords+`)`+keySeparator+secretValue, highEntropy, "secret", "token", "credential", "key"),
+		must(secretCamel+keySeparator+secretValue, highEntropy, "apikey", "accesskey", "privatekey", "secret", "token", "credential"),
+		must(secretPascal+keySeparator+secretValue, highEntropy, "secretkey", "signingkey", "encryptionkey"),
+		must(`(?i)(?:^|\s)--(?:[a-z0-9]+-)*(?:api-?key|access-key|secret|token|key)(?:=|\s+)`+secretValue, highEntropy, "secret", "token", "key"),
+		must(`(?i)(?:^|[^A-Za-z])(?:`+passwordKeywords+`)`+keySeparator+passwordValue, passwordLike, "passwd", "password", "passphrase", "pwd"),
+		must(passwordCamel+keySeparator+passwordValue, passwordLike, "pass", "pwd"),
 		// A bare "pass" key is a final segment (SMTP_PASS:, db-pass=) or
 		// takes "=" (pass=…), never "PASS:" (go test output) or bypass.
-		must(`(?i)[_-]pass`+keySeparator+passwordValue, passwordLike),
-		must(`(?i)(?:^|[^A-Za-z])pass[0-9_.-]*["']?\s*:?=\s*`+passwordValue, passwordLike),
-		must(`(?i)(?:^|\s)--(?:[a-z0-9]+-)*(?:pass(?:w(?:or)?d|phrase)?|pwd)(?:=|\s+)`+passwordValue, passwordLike),
+		must(`(?i)[_-]pass`+keySeparator+passwordValue, passwordLike, "_pass", "-pass"),
+		must(`(?i)(?:^|[^A-Za-z])pass[0-9_.-]*["']?\s*:?=\s*`+passwordValue, passwordLike, "pass"),
+		must(`(?i)(?:^|\s)--(?:[a-z0-9]+-)*(?:pass(?:w(?:or)?d|phrase)?|pwd)(?:=|\s+)`+passwordValue, passwordLike, "pass", "pwd"),
 		// Command-line credentials: docker login -p X, mysql -pX (no space),
 		// curl -u user:password; a quote before the value is skipped so
 		// "$TOKEN" is seen as the placeholder it is.
-		must(`\bdocker\s+login\b.*\s-p\s*["']?(?P<secret>[^\s"']{6,})`, notPlaceholder),
-		must(`\bmysql\b.*\s-p["']?(?P<secret>[^\s"']{6,})`, notPlaceholder),
-		must(`\bcurl\b.*\s(?:-u|--user)\s+[^\s:]+:["']?(?P<secret>[^\s"']{4,})`, notPlaceholder),
+		must(`\bdocker\s+login\b.*\s-p\s*["']?(?P<secret>[^\s"']{6,})`, notPlaceholder, "docker"),
+		must(`\bmysql\b.*\s-p["']?(?P<secret>[^\s"']{6,})`, notPlaceholder, "mysql"),
+		must(`\bcurl\b.*\s(?:-u|--user)\s+[^\s:]+:["']?(?P<secret>[^\s"']{4,})`, notPlaceholder, "curl"),
 		// Authorization: Token <token> (needs a digit) and cookie values.
-		must(`(?i)\bauthorization:\s*token\s+(?P<secret>[A-Za-z0-9._~+/-]{16,}=*)`, hasDigit),
+		must(`(?i)\bauthorization:\s*token\s+(?P<secret>[A-Za-z0-9._~+/-]{16,}=*)`, hasDigit, "authorization:"),
 		// The first and the last long pair of a cookie list are examined.
-		must(`(?i)\b(?:set-)?cookie:\s*(?:[^=;\s]+=[^;\s]*;\s*)*?[^=;\s]+=(?P<secret>[^;\s]{16,})`, highEntropy),
-		must(`(?i)\b(?:set-)?cookie:\s*(?:[^=;\s]+=[^;\s]*;\s*)*[^=;\s]+=(?P<secret>[^;\s]{16,})`, highEntropy),
+		must(`(?i)\b(?:set-)?cookie:\s*(?:[^=;\s]+=[^;\s]*;\s*)*?[^=;\s]+=(?P<secret>[^;\s]{16,})`, highEntropy, "cookie:"),
+		must(`(?i)\b(?:set-)?cookie:\s*(?:[^=;\s]+=[^;\s]*;\s*)*[^=;\s]+=(?P<secret>[^;\s]{16,})`, highEntropy, "cookie:"),
 	},
 	PresetEmails: {
-		must(`\b(?P<secret>[A-Za-z0-9._%+-]+@[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)*\.[A-Za-z]{2,})\b`, notSSHRemote),
+		must(`\b(?P<secret>[A-Za-z0-9._%+-]+@[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)*\.[A-Za-z]{2,})\b`, notSSHRemote, "@"),
 	},
 	PresetHomepaths: {
 		// /home/<user> and /Users/<user>, not inside a longer path segment
 		// (/var/home/…, x/home/…) and not /home itself.
-		must(`(?:^|[^A-Za-z0-9._-])(?P<secret>/(?:home|Users)/[A-Za-z0-9._-]+)`, nil),
+		must(`(?:^|[^A-Za-z0-9._-])(?P<secret>/(?:home|Users)/[A-Za-z0-9._-]+)`, nil, "/home/", "/users/"),
 	},
 }
 

@@ -119,6 +119,10 @@ CREATE TABLE screen_heads(
 ) STRICT;
 `
 
+// SealedSiblings are the suffixes of the SQLite journal files that must never
+// exist beside a sealed file.
+var SealedSiblings = [...]string{"-wal", "-shm", "-journal"}
+
 func sealedPrivate(path string) error {
 	info, err := os.Lstat(path)
 	if err != nil {
@@ -130,7 +134,7 @@ func sealedPrivate(path string) error {
 	if err := ownedBy(path, info); err != nil {
 		return err
 	}
-	for _, suffix := range []string{"-wal", "-shm", "-journal"} {
+	for _, suffix := range SealedSiblings {
 		if _, err := os.Lstat(path + suffix); !errors.Is(err, os.ErrNotExist) {
 			if err != nil {
 				return err

@@ -129,6 +129,14 @@ type recordedRow struct {
 //	before-commit  the progress row is updated too; COMMIT has not run
 //	after-commit   COMMIT returned; the owner has not been told
 //	checkpoint     a committed WAL is about to be checkpointed
+//
+// and, while Create runs:
+//
+//	create-directory  the store directory exists and is empty
+//	create-file       the database file exists and is empty
+//	create-wal        the file is a WAL database without a schema
+//	create-schema     the schema transaction is written; COMMIT has not run
+//	create-commit     COMMIT returned; the owner has not been told
 func (s *Store) fault(point string) error {
 	if s.hook == nil {
 		return nil
@@ -142,9 +150,19 @@ func (s *Store) fault(point string) error {
 // -wal and -shm files inherit 0600 rather than a umask-dependent mode. An
 // existing directory is refused: this never adopts or overwrites anything.
 //
+// When it returns, the whole store is durable: SQLite syncs the database file
+// when it becomes a WAL database, and the -wal file and its name when the
+// schema commits. A crash before that commit is durable leaves a directory
+// every later open refuses.
+//
 // identity.Segment is ignored. A store spans every segment of one logical
 // recording; the segment lives in the segments table.
 func Create(dir string, identity archive.Identity) (*Store, error) {
+	return createStore(dir, identity, nil)
+}
+
+func createStore(dir string, identity archive.Identity, hook func(point string) error) (*Store, error) {
+	fault := (&Store{hook: hook}).fault
 	if identity.Recording == "" || identity.Backend == "" || identity.Instance == "" {
 		return nil, createFailure(fmt.Errorf("visual store identity is incomplete"))
 	}
@@ -152,7 +170,7 @@ func Create(dir string, identity archive.Identity) (*Store, error) {
 	if err := os.Mkdir(dir, 0700); err != nil {
 		return nil, createFailure(err)
 	}
-	if err := syncDir(filepath.Dir(dir)); err != nil {
+	if err := errors.Join(syncDir(filepath.Dir(dir)), fault("create-directory")); err != nil {
 		return nil, createFailure(err)
 	}
 	path := filepath.Join(dir, DatabaseName)
@@ -160,13 +178,15 @@ func Create(dir string, identity archive.Identity) (*Store, error) {
 	if err != nil {
 		return nil, createFailure(err)
 	}
-	if err := errors.Join(f.Sync(), f.Close(), syncDir(dir)); err != nil {
+	// The conversion to WAL syncs the file itself.
+	if err := errors.Join(f.Close(), syncDir(dir), fault("create-file")); err != nil {
 		return nil, createFailure(err)
 	}
 	s, err := newStore(dir, modeCreate)
 	if err != nil {
 		return nil, err
 	}
+	s.hook = hook
 	if err := s.initialize(identity); err != nil {
 		_ = s.Close()
 		return nil, err
@@ -207,8 +227,9 @@ func newStore(dir string, mode openMode) (*Store, error) {
 		_ = db.Close()
 		return nil, createFailure(err)
 	}
-	// The -wal and -shm files exist now; re-check that SQLite created them with
-	// the database file's private mode rather than a umask-dependent one.
+	// Opening an existing store has created its -wal and -shm files; re-check
+	// that SQLite gave them the database file's private mode rather than a
+	// umask-dependent one. A new store has neither yet: initialize checks it.
 	if err := verifyPrivate(dir); err != nil {
 		_ = db.Close()
 		return nil, createFailure(err)
@@ -227,12 +248,15 @@ func newStore(dir string, mode openMode) (*Store, error) {
 }
 
 func (s *Store) initialize(identity archive.Identity) error {
+	if err := s.fault("create-wal"); err != nil {
+		return createFailure(err)
+	}
 	tx, err := s.db.Begin()
 	if err != nil {
 		return createFailure(err)
 	}
 	defer func() { _ = tx.Rollback() }()
-	if _, err := tx.Exec(schemaSQL); err != nil {
+	if _, err := tx.Exec(identitySQL + schemaSQL); err != nil {
 		return createFailure(err)
 	}
 	meta := [][2]string{
@@ -251,7 +275,18 @@ func (s *Store) initialize(identity archive.Identity) error {
 		VALUES(1, 0, 0, 0, 0, 0, 0, 0, 0, ?, 0, 0, 0)`, chainSeed); err != nil {
 		return createFailure(err)
 	}
+	if err := s.fault("create-schema"); err != nil {
+		return createFailure(err)
+	}
 	if err := tx.Commit(); err != nil {
+		return createFailure(err)
+	}
+	if err := s.fault("create-commit"); err != nil {
+		return createFailure(err)
+	}
+	// The -wal and -shm files exist only now; check that SQLite created them
+	// with the database file's private mode rather than a umask-dependent one.
+	if err := verifyPrivate(s.dir); err != nil {
 		return createFailure(err)
 	}
 	s.identity = identity

@@ -217,6 +217,10 @@ func startRecorder(ctx context.Context, r recorderSpec, t Target, spec CaptureSp
 		return nil, e
 	}
 	for _, d := range []string{"config", "state"} {
+		// Writing watch.json below syncs dir for both.
+		if e = os.Mkdir(filepath.Join(dir, d), 0700); e != nil && !os.IsExist(e) {
+			return nil, e
+		}
 		if e = privateDir(filepath.Join(dir, d)); e != nil {
 			return nil, e
 		}

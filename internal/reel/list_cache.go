@@ -128,11 +128,14 @@ func newListCache() *listCache {
 	}
 }
 
+// now is the wall clock without its monotonic reading: Go would compare those
+// instead and hide a wall clock that was set back since an entry was cached.
 func (c *listCache) now() time.Time {
+	now := time.Now()
 	if c.wallNow != nil {
-		return c.wallNow()
+		now = c.wallNow()
 	}
-	return time.Now()
+	return now.Round(0)
 }
 
 // prepare aligns the cache with the current library root and seal template.
