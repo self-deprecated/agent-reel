@@ -7,9 +7,11 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"runtime/debug"
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/self-deprecated/agent-reel/internal/activitystore"
@@ -113,6 +115,11 @@ func sealedIndexKeyCached(root, id string, g *libraryGuard, keys *sealedCache[se
 	if err != nil {
 		return sealedIndexSource{}, err
 	}
+	return locatedIndexKey(id, loc, keys)
+}
+
+// locatedIndexKey needs no guard, so several may run at once.
+func locatedIndexKey(id string, loc recordingLocation, keys *sealedCache[sealedIndexSource]) (sealedIndexSource, error) {
 	if loc.Kind != "sealed" {
 		return sealedIndexSource{}, errIndexNotSealed
 	}
@@ -223,11 +230,24 @@ func librarySealedIDs(ctx context.Context, root string, g *libraryGuard, keys *s
 		ids = append(ids, id)
 	}
 	sort.Strings(ids)
-	for _, id := range ids {
+	// The guard is not for concurrent use: locate first, then open in parallel.
+	locs, srcs, errs := make([]recordingLocation, len(ids)), make([]sealedIndexSource, len(ids)), make([]error, len(ids))
+	for i, id := range ids {
 		if err := ctx.Err(); err != nil {
 			return nil, nil, nil, err
 		}
-		src, e := sealedIndexKeyCached(root, id, g, keys)
+		locs[i], errs[i] = libraryLocate(root, id, g)
+	}
+	inParallel(ctx, len(ids), searchWorkers(), func(i int) {
+		if errs[i] == nil {
+			srcs[i], errs[i] = locatedIndexKey(ids[i], locs[i], keys)
+		}
+	})
+	if err := ctx.Err(); err != nil {
+		return nil, nil, nil, err
+	}
+	for i, id := range ids {
+		src, e := srcs[i], errs[i]
 		switch {
 		case errors.Is(e, errIndexNotSealed):
 			live = append(live, id)
@@ -272,6 +292,62 @@ type searchReport struct {
 // indexPolicy decides what a search does with a recording whose index is
 // missing or stale: build it now (CLI) or queue it and skip it (library UI).
 type indexPolicy func(ctx context.Context, src sealedIndexSource) (status string, err error)
+
+// searchWorkers is how many recordings one search reads at once: few, because a
+// library server answers other requests meanwhile and SQLite's allocator is
+// shared.
+var searchWorkers = func() int { return min(4, runtime.GOMAXPROCS(0)) }
+
+// inParallel calls work for 0..n-1, each once, on up to workers goroutines and
+// returns when all are done. Once ctx ends it starts no more.
+func inParallel(ctx context.Context, n, workers int, work func(int)) {
+	var next atomic.Int64
+	var panicked atomic.Pointer[string]
+	var wg sync.WaitGroup
+	for range min(n, workers) {
+		wg.Go(func() {
+			defer func() {
+				if p := recover(); p != nil {
+					text := fmt.Sprintf("%v\n%s", p, debug.Stack())
+					panicked.Store(&text)
+				}
+			}()
+			for i := int(next.Add(1)) - 1; i < n && ctx.Err() == nil; i = int(next.Add(1)) - 1 {
+				work(i)
+			}
+		})
+	}
+	wg.Wait()
+	if text := panicked.Load(); text != nil {
+		panic(*text) // on the caller's goroutine, where a server recovers it
+	}
+}
+
+// indexAnswer is what one recording's index answers when limit hits remain.
+type indexAnswer struct {
+	limit   int
+	openErr error // missing, stale or unreadable
+	other   bool  // names another recording
+	hits    []textindex.Hit
+	err     error
+}
+
+// askIndex searches for one hit more than limit, to tell whether there are
+// more; for none it only opens the index.
+func askIndex(ctx context.Context, root string, src sealedIndexSource, q textindex.Query, limit int) indexAnswer {
+	a := indexAnswer{limit: limit}
+	ix, err := textindex.OpenFresh(libraryIndexPath(root, src.id), src.digest)
+	if err != nil {
+		a.openErr = err
+		return a
+	}
+	defer ix.Close()
+	if a.other = ix.Meta().Recording != src.id; !a.other && limit > 0 {
+		q.Limit = min(limit+1, textindex.LimitMax)
+		a.hits, a.err = ix.Search(ctx, q)
+	}
+	return a
+}
 
 // searchLibrary searches recording id, or every sealed recording when id is
 // empty, under a total hit limit.
@@ -320,14 +396,26 @@ func searchLibraryCached(ctx context.Context, root, id string, q textindex.Query
 		}
 	}
 	var searched []searchRecording
-	for _, src := range sources {
+	workers := searchWorkers()
+	ahead := make([]indexAnswer, workers*workers) // one worker reads nothing ahead
+	for i, src := range sources {
+		remaining := q.Limit - len(report.Hits)
+		if i%len(ahead) == 0 {
+			inParallel(ctx, min(len(ahead), len(sources)-i), workers, func(k int) {
+				ahead[k] = askIndex(ctx, root, sources[i+k], q, remaining)
+			})
+		}
 		if err := ctx.Err(); err != nil {
 			return searchReport{}, err
 		}
 		row := searchRecording{Recording: src.id, Status: indexFresh}
-		path := libraryIndexPath(root, src.id)
-		ix, e := textindex.OpenFresh(path, src.digest)
-		if e != nil {
+		a := ahead[i%len(ahead)]
+		// Hits since then lowered the limit. An answer within the new one read
+		// the whole index, as a search with that limit does; ask again otherwise.
+		if remaining > 0 && remaining < a.limit && (a.err != nil || len(a.hits) > remaining) {
+			a = askIndex(ctx, root, src, q, remaining)
+		}
+		if a.openErr != nil {
 			status, perr := policy(ctx, src)
 			if perr != nil {
 				row.Status, row.Reason = indexUnavailable, sealDiagnostic(perr)
@@ -342,34 +430,24 @@ func searchLibraryCached(ctx context.Context, root, id string, q textindex.Query
 				report.Recordings = append(report.Recordings, row)
 				continue
 			}
-			if ix, e = textindex.OpenFresh(path, src.digest); e != nil {
-				row.Status, row.Reason = indexUnavailable, sealDiagnostic(e)
+			if a = askIndex(ctx, root, src, q, remaining); a.openErr != nil {
+				row.Status, row.Reason = indexUnavailable, sealDiagnostic(a.openErr)
 				report.Recordings = append(report.Recordings, row)
 				continue
 			}
 		}
-		if ix.Meta().Recording != src.id {
-			_ = ix.Close()
+		if a.other {
 			row.Status, row.Reason = indexUnavailable, "text index names another recording"
 			report.Recordings = append(report.Recordings, row)
 			continue
 		}
-		remaining := q.Limit - len(report.Hits)
-		var hits []textindex.Hit
-		if remaining > 0 {
-			sub := q
-			sub.Limit = min(remaining+1, textindex.LimitMax)
-			hits, e = ix.Search(ctx, sub)
-		}
-		_ = ix.Close()
-		if e != nil {
-			return searchReport{}, e
-		}
-		if len(hits) > remaining {
-			hits, report.More = hits[:remaining], true
-		}
+		hits := a.hits
 		if remaining <= 0 {
-			report.More = true
+			hits, report.More = nil, true
+		} else if a.err != nil {
+			return searchReport{}, a.err
+		} else if len(hits) > remaining {
+			hits, report.More = hits[:remaining], true
 		}
 		row.Hits = len(hits)
 		if len(hits) > 0 {
