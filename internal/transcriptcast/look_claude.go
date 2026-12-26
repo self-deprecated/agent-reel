@@ -90,10 +90,39 @@ func folded(it *transcript.Item) bool {
 	return false
 }
 
-func (l *claudeLook) folds(it *transcript.Item) bool { return folded(it) }
+func (l *claudeLook) hidden(it *transcript.Item) bool {
+	switch it.Kind {
+	case transcript.KindReasoning:
+		return l.s.Show.Reasoning == "hidden"
+	case transcript.KindAssistant:
+		return strings.TrimSpace(clean(it.Text)) == ""
+	}
+	return false
+}
 
-func (l *claudeLook) hides(e *entry) bool {
-	return e.blank || e.reasoning() && l.s.Show.Reasoning == "hidden"
+func (l *claudeLook) units(es []*entry) []unit {
+	return foldUnits(es, folded, l.hidden)
+}
+
+// foldUnits groups consecutive foldable tool calls; hidden items neither show
+// nor split a group.
+func foldUnits(es []*entry, fold func(*transcript.Item) bool, hidden func(*transcript.Item) bool) []unit {
+	var out []unit
+	for _, e := range es {
+		if e.item != nil && fold(e.item) {
+			if n := len(out); n > 0 && out[n-1].group != nil {
+				out[n-1].group = append(out[n-1].group, e.item)
+			} else {
+				out = append(out, unit{group: []*transcript.Item{e.item}})
+			}
+			continue
+		}
+		if e.item != nil && hidden(e.item) {
+			continue
+		}
+		out = append(out, unit{e: e})
+	}
+	return out
 }
 
 func (l *claudeLook) blink(now time.Time) (string, string) {
@@ -368,7 +397,7 @@ func (l *claudeLook) status(th *thread, now time.Time) line {
 		segs = append(segs, seg{string(r), style})
 	}
 	info := []string{clock(now.Sub(th.runStarted))}
-	if n := th.runOutput; n > 0 {
+	if n := th.runOutput(); n > 0 {
 		info = append(info, "↓ "+tokens(n)+" tokens")
 	}
 	segs = append(segs, seg{" (" + strings.Join(info, " · "), k.fg("inactive")})

@@ -63,11 +63,17 @@ func explored(it *transcript.Item) bool {
 	return false
 }
 
-func (l *codexLook) folds(it *transcript.Item) bool { return explored(it) }
-
-func (l *codexLook) hides(e *entry) bool {
-	return e.blank || e.reasoning() && (l.s.Show.Reasoning != "full" || strings.TrimSpace(e.item.Text) == "")
+func (l *codexLook) hidden(it *transcript.Item) bool {
+	switch it.Kind {
+	case transcript.KindReasoning:
+		return l.s.Show.Reasoning != "full" || strings.TrimSpace(it.Text) == ""
+	case transcript.KindAssistant:
+		return strings.TrimSpace(clean(it.Text)) == ""
+	}
+	return false
 }
+
+func (l *codexLook) units(es []*entry) []unit { return foldUnits(es, explored, l.hidden) }
 
 // bullet is the "•" of an item: green/red when a call is done, blinking
 // while it runs, plain for messages.
