@@ -97,6 +97,14 @@ If there is data it cannot seal, it keeps the source and says so;
 `--discard-tail` lets it drop that tail. Long recordings may need bigger
 budgets: `--decoded-bytes` and `--work`.
 
+**If the session closes first**, without `areel stop`, the recording ends as
+**interrupted** and keeps everything it had committed. Run `areel recover ID`
+to seal it, at once if you like; nothing seals it on its own. After that,
+`areel record` can record a session of that name again. For the first minute
+the recorder still accepts the last [activity rows](integrations.md#activity)
+of agents that are shutting down. Then it leaves, and `areel mark` and activity
+are refused.
+
 `areel doctor REC` checks a recording without changing it, and
 `areel doctor file.areel` checks a standalone file.
 
