@@ -8,16 +8,19 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math/rand"
 	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/self-deprecated/agent-reel/internal/castexport"
 	"github.com/self-deprecated/agent-reel/internal/repaint"
+	"github.com/self-deprecated/agent-reel/internal/seal"
 	"github.com/self-deprecated/agent-reel/internal/visualcapture"
 	"github.com/self-deprecated/agent-reel/internal/visualstore"
 )
@@ -642,4 +645,119 @@ func TestVisualHistoryPageLoadsNeverExhaustCutoffs(t *testing.T) {
 	if n := len(g.h.history.store.cutoffs); n > historyCutoffsMax {
 		t.Fatalf("store holds %d cutoffs, bound %d", n, historyCutoffsMax)
 	}
+}
+
+// visualWindowOracle renders window number as the contract says, with a plain
+// Screen of a fresh reader for every view.
+func visualWindowOracle(t *testing.T, r *visualstore.Reader, c *visualHistoryCutoff, number int) string {
+	t.Helper()
+	ctx, w := context.Background(), c.windows[number]
+	screen := func(v visualstore.ViewRecord) castexport.Screen {
+		s, e := r.Screen(ctx, c.sel, v.ScreenID)
+		if e != nil {
+			t.Fatal(e)
+		}
+		s.Cursor = v.Cursor
+		return s
+	}
+	text := func(s string, e error) string {
+		if e != nil {
+			t.Fatal(e)
+		}
+		raw, e := json.Marshal(s)
+		if e != nil {
+			t.Fatal(e)
+		}
+		return string(raw)
+	}
+	previous := blankScreen(c.cols, c.rows)
+	if w.hasPrev {
+		previous = screen(w.prev)
+	}
+	out := fmt.Sprintf(`{"snapshot":{"cols":%d,"rows":%d,"init":%s},"events":[`, previous.Cols, previous.Rows, text(repaint.Full(previous)))
+	views, e := r.Views(ctx, c.sel, c.segment, w.firstSeq, w.views)
+	if e != nil || len(views) != w.views {
+		t.Fatal(len(views), e)
+	}
+	for i, v := range views {
+		next := screen(v)
+		if i > 0 {
+			out += ","
+		}
+		out += fmt.Sprintf(`[%s,"o",%s]`, visualSecondsText(v.Point.At), text(repaint.Rows(previous, next)))
+		previous = next
+	}
+	if number == len(c.windows)-1 && views[len(views)-1].Point.At < c.end {
+		out += fmt.Sprintf(`,[%s,"o",""]`, visualSecondsText(c.end))
+	}
+	return out + "]}"
+}
+
+// Concurrent viewers seek at random in a recording while it is written, then
+// sealed: every window is byte for byte the uncached rendering of its cutoff.
+func TestVisualHistoryWindowsEqualUncached(t *testing.T) {
+	g := newVisualGUI(t, "recording")
+	g.begin(1, 80, 24)
+	rng := rand.New(rand.NewSource(11))
+	lines, at := make([]string, 23), 0.0
+	grow := func(views int) {
+		for range views {
+			at += 0.25
+			if rng.Intn(5) == 0 {
+				lines = append(append([]string(nil), lines[1:]...), fmt.Sprintf("line %d", rng.Intn(1<<30)))
+			}
+			g.view(at, visualGUIText(append(append([]string(nil), lines...), fmt.Sprintf("spinner %d", rng.Intn(8)))...))
+		}
+		g.commit(at + 1)
+	}
+	config := visualTestConfig()
+	config.budgets.WindowViews, config.budgets.WindowSpan = 40, time.Hour
+	check := func(open func(string) (*visualstore.Reader, error), path string, during func()) {
+		t.Helper()
+		c := visualBuild(t, g, config)
+		r, e := open(path)
+		if e != nil {
+			t.Fatal(e)
+		}
+		defer r.Close()
+		want := make([]string, len(c.windows))
+		for n := range want {
+			want[n] = visualWindowOracle(t, r, c, n)
+		}
+		var wg sync.WaitGroup
+		for viewer := range 4 {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				rng := rand.New(rand.NewSource(int64(viewer)))
+				for range 12 {
+					n := rng.Intn(len(want))
+					got, e := c.Window(context.Background(), n)
+					if e != nil || string(got) != want[n] {
+						t.Errorf("window %d of %d differs (%v)", n, len(want), e)
+						return
+					}
+				}
+			}()
+		}
+		during()
+		wg.Wait()
+	}
+	live := filepath.Join(g.dir, visualcapture.StoreDirName)
+	for range 3 {
+		grow(200)
+		check(visualstore.OpenReader, live, func() { grow(60) })
+	}
+	g.completeAt(at + 2)
+	g.setStatus("stopped")
+	g.acknowledge()
+	g.closeWriter()
+	path := filepath.Join(g.root, g.id+".areel")
+	if _, e := seal.Seal(context.Background(), seal.Source{RecordingDir: g.dir}, seal.Destination{Path: path}, sealedDifferentialOptions()); e != nil {
+		t.Fatal(e)
+	}
+	if e := os.RemoveAll(g.dir); e != nil {
+		t.Fatal(e)
+	}
+	check(visualstore.OpenSealed, path, func() {})
 }

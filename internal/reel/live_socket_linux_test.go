@@ -161,6 +161,41 @@ func TestLiveSocketDiscoveryRechecks(t *testing.T) {
 	}
 }
 
+// A recorder closes a descriptor whenever one of its viewers leaves. One that
+// disappears between the listing and its link refuses nobody else, but without
+// the listener's own there is no listener.
+func TestLiveSocketDiscoveryIgnoresClosedDescriptors(t *testing.T) {
+	for _, test := range []struct {
+		closed  string
+		refused bool
+	}{{closed: "7"}, {closed: "3", refused: true}} {
+		t.Run(test.closed, func(t *testing.T) {
+			p, id, _, _ := liveSocketFixture()
+			link := p.link
+			p.fds = func(string) ([]string, error) { return []string{"0", "7", "3"}, nil }
+			p.link = func(path string) (string, error) {
+				if path == "/proc/99/fd/"+test.closed {
+					return "", &os.PathError{Op: "readlink", Path: path, Err: os.ErrNotExist}
+				}
+				return link(path)
+			}
+			socket, err := p.discover(id)
+			if test.refused {
+				if err == nil {
+					t.Fatalf("closed listener accepted: %+v", socket)
+				}
+				return
+			}
+			if err != nil || socket.Port != 45000 || socket.Inode != 123 {
+				t.Fatalf("%+v %v", socket, err)
+			}
+			if err = p.validate(socket); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
 // P2: a sandboxed service whose proc access to the recorder is denied gets a
 // classified refusal (errLiveProcUnreadable), never an accepted socket and
 // never a "namespace changed" misreport. A real mismatch stays a mismatch.

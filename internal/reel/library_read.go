@@ -558,7 +558,7 @@ func libraryListCached(ctx context.Context, root, after string, limit int, seale
 		}
 	}
 	page = libraryPage{Coverage: "observed-page-only", After: after, NextAfter: after, Items: []libraryRecording{}}
-	names, unexpected, observed, e := libraryNames(root, g)
+	names, unexpected, observed, e := libraryNames(root, g, libraryEntriesMax)
 	if e != nil {
 		return page, e
 	}

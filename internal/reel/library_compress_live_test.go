@@ -107,7 +107,8 @@ func TestLibraryLiveBytesIgnoreAcceptEncoding(t *testing.T) {
 		fmt.Fprintf(c, "GET %s HTTP/1.1\r\nHost: %s\r\n%s\r\n", path, address, extra)
 		raw, e := io.ReadAll(c)
 		if e != nil {
-			t.Fatal(path, e)
+			// A refusal is a whole response on a connection that stays open.
+			t.Fatalf("%s: %v after %d bytes: %.300q", path, e, len(raw), raw)
 		}
 		head, body, _ := bytes.Cut(raw, []byte("\r\n\r\n"))
 		if i := bytes.Index(head, []byte("\r\nDate: ")); i >= 0 {
@@ -128,10 +129,11 @@ func TestLibraryLiveBytesIgnoreAcceptEncoding(t *testing.T) {
 		{"websocket", live, websocket, "\r\n\r\nGET /ws HTTP/1.1\r\n"},
 	} {
 		var plain, coded []byte
-		// The pages show the elapsed time, which may tick between the two.
+		// The pages show the elapsed time, which may tick between the two. The
+		// live stream has no such excuse: one difference is a failure.
 		for range 20 {
 			plain, coded = exchange(c.path, c.extra), exchange(c.path, c.extra+"Accept-Encoding: gzip, deflate, br\r\n")
-			if bytes.Equal(plain, coded) {
+			if bytes.Equal(plain, coded) || c.name == "websocket" {
 				break
 			}
 		}

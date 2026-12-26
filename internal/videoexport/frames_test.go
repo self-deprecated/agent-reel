@@ -220,7 +220,7 @@ func TestFramesCastGeometries(t *testing.T) {
 		return path
 	}
 	path := write(`{"version":3,"term":{"cols":80,"rows":24}}` + "\n[0.5,\"o\",\"x\"]\n[0.5,\"r\",\"100x30\"]\n[0.5,\"r\",\"80x24\"]\n[0.5,\"r\",\"100x30\"]\n")
-	got, err := castGeometries(context.Background(), path)
+	got, err := castGeometries(context.Background(), path, nil)
 	if err != nil || !reflect.DeepEqual(got, []Geometry{{80, 24}, {100, 30}}) {
 		t.Fatalf("%v %v", got, err)
 	}
@@ -230,12 +230,99 @@ func TestFramesCastGeometries(t *testing.T) {
 		fmt.Fprintf(&b, "[0.1,\"r\",\"%dx%d\"]\n", 80+i, 24)
 	}
 	path = write(b.String())
-	if _, err := castGeometries(context.Background(), path); err == nil {
+	if _, err := castGeometries(context.Background(), path, nil); err == nil {
 		t.Fatal("17 geometries accepted")
 	}
 	// Legacy admission has no geometry-count policy.
 	if err := admitCast(context.Background(), path); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// markEvents marks exactly the frames an event may first show on: a missing mark
+// would repeat a stale screen.
+func TestFramesMarkEvents(t *testing.T) {
+	const v3, v2 = `{"version":3,"term":{"cols":80,"rows":24}}`, `{"version":2,"width":80,"height":24}`
+	for name, c := range map[string]struct {
+		cast string
+		rate Rate
+		want string // one digit per frame
+	}{
+		"half a frame early":      {v3 + "\n[0,\"o\",\"a\"]\n[0.25,\"o\",\"b\"]\n[0.55,\"o\",\"\"]\n", Rate{10, 1}, "11010000110"},
+		"on the frame instant":    {v3 + "\n[0.3,\"o\",\"a\"]\n", Rate{10, 1}, "10011000000"},
+		"just after the instant":  {v3 + "\n[0.3005,\"o\",\"a\"]\n", Rate{10, 1}, "10011000000"},
+		"between two instants":    {v3 + "\n[0.31,\"o\",\"a\"]\n[0.05,\"o\",\"b\"]\n", Rate{10, 1}, "10001000000"},
+		"any event kind":          {v3 + "\n[0.25,\"m\",\"\"]\n[0.2,\"i\",\"x\"]\n[0.2,\"zz\",\"\"]\n", Rate{10, 1}, "10010101000"},
+		"resize settles":          {v3 + "\n[0.25,\"r\",\"100x30\"]\n", Rate{10, 1}, "10011000000"},
+		"last frame":              {v3 + "\n[0.95,\"o\",\"a\"]\n[5,\"o\",\"\"]\n", Rate{10, 1}, "10000000001"},
+		"1 fps":                   {v3 + "\n[2.5,\"o\",\"a\"]\n", Rate{1, 1}, "10010000000"},
+		"rational rate":           {v3 + "\n[0.1501,\"o\",\"a\"]\n", Rate{30000, 1001}, "10000100000"},
+		"v2 paints every frame":   {v2 + "\n[0.25,\"o\",\"a\"]\n", Rate{10, 1}, "11111111111"},
+		"a line the player skips": {v3 + "\n [0.25,\"o\",\"a\"]\n", Rate{10, 1}, "11111111111"},
+	} {
+		path := filepath.Join(t.TempDir(), "source.cast")
+		if err := os.WriteFile(path, []byte(c.cast), 0600); err != nil {
+			t.Fatal(err)
+		}
+		changed := make([]bool, len(c.want))
+		changed[0] = true
+		if _, err := castGeometries(context.Background(), path, markEvents(changed, c.rate)); err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		got := ""
+		for _, b := range changed {
+			got += map[bool]string{false: "0", true: "1"}[b]
+		}
+		if got != c.want {
+			t.Errorf("%s: changed %s, want %s", name, got, c.want)
+		}
+	}
+}
+
+// nextFrame repeats a picture only for a short time or after painting the end of
+// the stretch gave the same one, and otherwise paints the stretch.
+func TestFramesNextFrame(t *testing.T) {
+	for name, c := range map[string]struct {
+		changed string // one digit per frame; frame 0 always counts
+		screen  string // what a paint of each frame shows
+		rate    Rate
+		paints  []int
+		want    string // what the video shows
+	}{
+		"every frame changes":      {"1111", "abcd", Rate{10, 1}, []int{0, 1, 2, 3}, "abcd"},
+		"short repeat":             {"00001", "aaaab", Rate{10, 1}, []int{0, 4}, "aaaab"},
+		"long repeat is checked":   {"0000001", "aaaaaab", Rate{10, 1}, []int{0, 5, 6}, "aaaaaab"},
+		"a missed change":          {"0000001", "aaabbbc", Rate{10, 1}, []int{0, 5, 1, 2, 3, 4, 5, 6}, "aaabbbc"},
+		"a stale first picture":    {"010000000", "axbbbbbbb", Rate{10, 1}, []int{0, 1, 8, 2, 3, 4, 5, 6, 7, 8}, "axbbbbbbb"},
+		"every stretch is checked": {"0000001000000", "aaaaaabbbbbbc", Rate{10, 1}, []int{0, 5, 6, 12, 7, 8, 9, 10, 11, 12}, "aaaaaabbbbbbc"},
+		"1 fps checks every one":   {"000", "aab", Rate{1, 1}, []int{0, 2, 1, 2}, "aab"},
+	} {
+		changed := make([]bool, len(c.changed))
+		for k := range changed {
+			changed[k] = c.changed[k] == '1'
+		}
+		var paints []int
+		var last []byte
+		got := ""
+		for k := range changed {
+			var err error
+			last, err = nextFrame(context.Background(), changed, k, c.rate, last, func(k int) ([]byte, error) {
+				paints = append(paints, k)
+				return []byte{c.screen[k]}, nil
+			})
+			if err != nil {
+				t.Fatalf("%s: %v", name, err)
+			}
+			got += string(last)
+		}
+		if got != c.want || !reflect.DeepEqual(paints, c.paints) {
+			t.Errorf("%s: shows %s painting %v, want %s painting %v", name, got, paints, c.want, c.paints)
+		}
+	}
+	gone, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := nextFrame(gone, []bool{true, false}, 1, Rate{10, 1}, []byte("a"), nil); !errors.Is(err, context.Canceled) {
+		t.Fatalf("repeated a frame after the browser was gone: %v", err)
 	}
 }
 
