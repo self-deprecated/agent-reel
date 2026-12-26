@@ -191,6 +191,32 @@ func recoverGate(ctx context.Context, root, dir string, state State, raw []byte,
 	return rep, nil
 }
 
+// releaseSettledHolder ends the idle holder of a settled interrupted recording,
+// which otherwise stays for holderIdle, so recover works at once. The state on
+// disk proves there is no capture left to stop: the request is the documented
+// stop of an interrupted recording, which keeps the interruption and which
+// holders of older versions grant too. It decides nothing: recoverGate still
+// refuses unless every owned process is proven absent.
+func releaseSettledHolder(ctx context.Context, dir, id string, observe offlineObservation) {
+	var state State
+	if _, e := offlineJSON(filepath.Join(dir, "state.json"), 4<<20, &state); e != nil || state.ID != id || requireVisualFormat(state.Format) != nil || !settledInterruption(state) {
+		return
+	}
+	present := func() bool {
+		view, e := observe.view()
+		return evidence("holder", state.Holder, view, e, observe.identity).Status == "present"
+	}
+	if !present() {
+		return
+	}
+	if got, _ := call(dir, "stop"); got.ID != id {
+		return
+	}
+	for deadline := time.Now().Add(controlDeadline); present() && ctx.Err() == nil && time.Now().Before(deadline); {
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
 func recoverRecording(ctx context.Context, root, id string, opts recoverOptions, observe offlineObservation) (out recoverReport, err error) {
 	started := time.Now()
 	defer func() { out.Elapsed = time.Since(started).String() }()
@@ -219,6 +245,7 @@ func recoverRecording(ctx context.Context, root, id string, opts recoverOptions,
 		if err = existingPrivateDirectory(dir); err != nil {
 			return
 		}
+		releaseSettledHolder(ctx, dir, id, observe)
 		raw, err = offlineJSON(filepath.Join(dir, "state.json"), 4<<20, &state)
 		if err != nil {
 			return

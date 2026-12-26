@@ -132,6 +132,9 @@ func activityCLI(args []string, input io.Reader, out, errOut io.Writer) error {
 		}
 	}
 	res, e := callActivity(dir, req)
+	if errors.Is(e, errActivityEndpoint) && settledInterruption(state) {
+		return fmt.Errorf("recording %s is interrupted and its recorder has left; activity is no longer accepted", shortID(state.ID))
+	}
 	if e != nil {
 		return e
 	}
@@ -148,6 +151,9 @@ func activityCLI(args []string, input io.Reader, out, errOut io.Writer) error {
 
 // errActivitySuperseded refuses a binding whose target has a newer recording.
 var errActivitySuperseded = errors.New("activity recording superseded")
+
+// errActivityEndpoint marks a recording without a listening activity receiver.
+var errActivityEndpoint = errors.New("activity endpoint unavailable")
 
 // activityBinding checks that recording id is a live, current, visual/1
 // directory recording with a holder to receive activity: sealed, stopped and
@@ -200,7 +206,7 @@ func callActivityWithin(dir string, req activityRequest, connect, exchange time.
 	socket := filepath.Join(dir, "activity.sock")
 	st, e := os.Lstat(socket)
 	if e != nil {
-		return res, fmt.Errorf("activity endpoint unavailable: %w", e)
+		return res, fmt.Errorf("%w: %w", errActivityEndpoint, e)
 	}
 	if st.Mode()&os.ModeSocket == 0 || st.Mode().Perm()&0077 != 0 || !privateOwner(st) {
 		return res, fmt.Errorf("unsafe activity socket")
@@ -214,7 +220,7 @@ func callActivityWithin(dir string, req activityRequest, connect, exchange time.
 	}
 	conn, e := net.DialTimeout("unix", socket, connect)
 	if e != nil {
-		return res, fmt.Errorf("activity endpoint unavailable: %w", e)
+		return res, fmt.Errorf("%w: %w", errActivityEndpoint, e)
 	}
 	defer conn.Close()
 	if e = conn.SetDeadline(time.Now().Add(exchange)); e != nil {
