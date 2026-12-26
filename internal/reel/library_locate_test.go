@@ -397,7 +397,23 @@ func locateNames(t *testing.T, entries []os.DirEntry, id string, templates ...st
 	return names
 }
 
+// foldsCase reports whether the file system holding dir ignores case.
+func foldsCase(t *testing.T, dir string) bool {
+	t.Helper()
+	path := filepath.Join(dir, "case-probe")
+	if e := os.WriteFile(path, nil, 0600); e != nil {
+		t.Fatal(e)
+	}
+	defer os.Remove(path)
+	_, e := os.Lstat(filepath.Join(dir, "CASE-PROBE"))
+	if e != nil && !errors.Is(e, os.ErrNotExist) {
+		t.Fatal(e)
+	}
+	return e == nil
+}
+
 func TestLocateAgreesWithEveryTemplate(t *testing.T) {
+	folds := foldsCase(t, t.TempDir())
 	templates := []string{"{id}", "{target}{id}", "{id}{target}", "{target}{id}{backend}", "abc{id}", "{id}abc", "{id}.areel", "{date}-{time}-{backend}-{target}-{id}", "x.{id}", strings.Repeat("f", 168) + "{id}"}
 	a, b := strings.Repeat("a", 32), "0123456789abcdef0123456789abcdef"
 	shifted := b[1:] + "0" // overlaps b when a hex digit follows it
@@ -439,6 +455,11 @@ func TestLocateAgreesWithEveryTemplate(t *testing.T) {
 						t.Fatal(e)
 					}
 					want := locateNames(t, entries, id, searched...)
+					// {id} alone opens its one path instead of searching, so
+					// a file system that ignores case also finds the upper-case name.
+					if folds && tpl == "{id}" && launchTemplate == "" && strings.EqualFold(name, id+".areel") {
+						want = []string{id + ".areel"}
+					}
 					loc, e := libraryLocate(root, id, newLibraryGuard(withSealName(context.Background(), tpl)))
 					if e != nil || (loc.Kind == "sealed") != (len(want) == 1) || len(want) == 1 && loc.Name != want[0] {
 						t.Fatalf("template %q launch %q id %s name %q: %+v %v, want %v", tpl, launchTemplate, id, name, loc, e, want)
