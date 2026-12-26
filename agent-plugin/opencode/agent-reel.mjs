@@ -47,6 +47,9 @@ function remember(map, key, value, max) {
 // functions (which JSON cannot carry) are taken from it, by the tests.
 export default async function agentReel(_input, options) {
   if (/^(off|0|false)$/i.test(String(process.env.AREEL_HOOK ?? "").trim())) return {};
+  // Outside Zellij and tmux areel can only answer no-caller-terminal, and it
+  // inherits this environment: spawn nothing, unless a log wants the outcomes.
+  if (!process.env.ZELLIJ_SESSION_NAME && !process.env.TMUX && !process.env.AREEL_HOOK_LOG) return {};
   const spawner = typeof options?.spawn === "function" ? options.spawn : spawnAreel;
   const now = typeof options?.now === "function" ? options.now : () => performance.now();
   // Session id -> {parent: string|null, prompted, ended}; a child (parent set)
