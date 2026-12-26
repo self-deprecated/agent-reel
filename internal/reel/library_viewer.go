@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/url"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -133,6 +134,10 @@ type libraryViewer struct {
 	// player. Notice keeps the detailed account for Diagnostics.
 	Status  string
 	Problem bool
+	// ReopenURL is the one way on from a history that cannot be shown: a
+	// fresh history of the segment, pinned only when the user follows it.
+	// ReopenAt is it without its position, for a player that stops later.
+	ReopenURL, ReopenLabel, ReopenAt string
 	// Segment is the selected segment (0 when none). PlayFromStartURL opens
 	// its history from the start. MarksAPI and SummaryAPI are the rail's
 	// JSON sources.
@@ -258,6 +263,9 @@ func (h *libraryHandler) viewer(ctx context.Context, id string, q libraryViewerQ
 			v.Status, v.Problem = "Playback unavailable. Reopen the recording to try again.", true
 			v.HistoryURL = viewerURL(id, "history", selected, 0)
 			switch {
+			case q.Cutoff != "" && errors.Is(err, ErrHistoryUnavailable):
+				v.Status = "This saved view has expired."
+				v.ReopenURL, v.ReopenLabel = viewerURL(id, "history", selected, q.At), "Continue from "+libraryClock(math.Floor(q.At))
 			case errors.Is(err, ErrHistoryBusy):
 				v.Notice = "Another history cutoff is being prepared. Retry explicitly; Live is unaffected."
 				v.Status = "Another recording is being prepared for playback. Try again in a moment."
@@ -290,6 +298,7 @@ func (h *libraryHandler) viewer(ctx context.Context, id string, q libraryViewerQ
 			return row, v, nil
 		}
 		v.Source = fmt.Sprintf("/history/%s/%d/%s/index", id, selected, v.Cutoff)
+		v.ReopenAt = strings.TrimSuffix(viewerURL(id, "history", selected, 0), "0")
 		v.KeysAPI = fmt.Sprintf("/api/recordings/%s/keys?segment=%d", id, selected)
 		v.Notice = fmt.Sprintf("History · segment %d · durable cutoff %.3fs (visual/1). Later views and uncommitted tails are excluded. Playback never switches to Live.", selected, selection.Duration)
 	}
