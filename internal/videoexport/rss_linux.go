@@ -19,6 +19,10 @@ func processRSS(pid int) (int64, error) {
 		return 0, e
 	}
 	defer f.Close()
+	return readRSS(f)
+}
+
+func readRSS(f io.Reader) (int64, error) {
 	b, e := io.ReadAll(io.LimitReader(f, 256))
 	if e != nil {
 		return 0, e

@@ -819,6 +819,11 @@ func (r *Renderer) ComposeStill(parent context.Context, req ComposeRequest, fram
 	if err = os.WriteFile(staged, still, 0600); err != nil {
 		return ComposeResult{}, err
 	}
+	// The watcher writes the peak until it is stopped, and a breached limit must
+	// not publish the still.
+	if err = j.page.finish(); err != nil {
+		return ComposeResult{}, err
+	}
 	j.result.Frames = 1
 	j.result.ElapsedSeconds = time.Since(start).Seconds()
 	j.result.PeakRSSBytes = j.page.peak
