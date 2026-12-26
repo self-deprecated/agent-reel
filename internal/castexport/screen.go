@@ -97,6 +97,9 @@ func (s Screen) Equal(o Screen) bool {
 		if len(s.Cells[row]) != len(o.Cells[row]) {
 			return false
 		}
+		if len(s.Cells[row]) > 0 && &s.Cells[row][0] == &o.Cells[row][0] {
+			continue // one row shared by both screens, see Apply
+		}
 		for col := range s.Cells[row] {
 			if s.Cells[row][col] != o.Cells[row][col] {
 				return false
@@ -118,9 +121,11 @@ func (s Screen) wellFormed() bool {
 	return true
 }
 
-// Apply returns a NEW screen; the receiver is never modified. When the delta
-// reports a different geometry it must carry every row, because no cell of the
-// old screen can be trusted to survive a reflow.
+// Apply returns a NEW screen; the receiver is never modified. Rows the delta
+// does not carry are shared between the two, so neither screen's cells may be
+// written afterwards. When the delta reports a different geometry it must carry
+// every row, because no cell of the old screen can be trusted to survive a
+// reflow.
 func (s Screen) Apply(d ScreenDelta) (Screen, error) {
 	if !validGeometry(d.Cols, d.Rows) {
 		return Screen{}, fmt.Errorf("visible delta geometry exceeds bound")
@@ -151,9 +156,7 @@ func (s Screen) Apply(d ScreenDelta) (Screen, error) {
 		if !s.wellFormed() {
 			return Screen{}, fmt.Errorf("visible screen does not match its own geometry")
 		}
-		for row := range s.Cells {
-			result.Cells[row] = append([]Cell(nil), s.Cells[row]...)
-		}
+		copy(result.Cells, s.Cells)
 	}
 	for _, update := range d.Updates {
 		result.Cells[update.Row] = append([]Cell(nil), update.Cells...)
@@ -190,6 +193,20 @@ func validRow(cells []Cell) error {
 	return nil
 }
 
+// take consumes the next n bytes, valid until the next read. Unlike a buffer
+// passed to io.ReadFull they need no allocation; the errors are the same.
+func take(r *bufio.Reader, n int) ([]byte, error) {
+	b, err := r.Peek(n)
+	if err != nil {
+		if err == io.EOF && len(b) > 0 {
+			err = io.ErrUnexpectedEOF
+		}
+		return nil, err
+	}
+	_, err = r.Discard(n)
+	return b, err
+}
+
 func decodeColor(r *bufio.Reader) (Color, int, error) {
 	kind, err := r.ReadByte()
 	if err != nil {
@@ -205,8 +222,8 @@ func decodeColor(r *bufio.Reader) (Color, int, error) {
 		}
 		return Color{Kind: ColorIndexed, Index: index}, 2, nil
 	case ColorRGB:
-		var value [3]byte
-		if _, err := io.ReadFull(r, value[:]); err != nil {
+		value, err := take(r, 3)
+		if err != nil {
 			return Color{}, 0, err
 		}
 		return Color{Kind: ColorRGB, R: value[0], G: value[1], B: value[2]}, 4, nil
@@ -216,8 +233,8 @@ func decodeColor(r *bufio.Reader) (Color, int, error) {
 }
 
 func decodeCell(r *bufio.Reader) (Cell, int, error) {
-	var head [5]byte
-	if _, err := io.ReadFull(r, head[:]); err != nil {
+	head, err := take(r, 5)
+	if err != nil {
 		return Cell{}, 0, err
 	}
 	code := binary.BigEndian.Uint32(head[:4])

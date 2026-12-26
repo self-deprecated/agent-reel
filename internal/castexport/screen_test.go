@@ -4,6 +4,9 @@ import (
 	"bufio"
 	"bytes"
 	"encoding/binary"
+	"fmt"
+	"io"
+	"slices"
 	"testing"
 )
 
@@ -125,6 +128,42 @@ func TestScreenApplySameGeometry(t *testing.T) {
 	got.Cells[1][0].Char = 'z'
 	if delta.Updates[0].Cells[0].Char != 'c' {
 		t.Fatal("Apply aliased the delta's cells")
+	}
+}
+
+// A chain of screens shares the rows its deltas do not carry, and no later
+// Apply writes into an earlier screen.
+func TestScreenApplySharesRowsWithoutAliasing(t *testing.T) {
+	const cols, rows = 12, 6
+	current := blankScreen(cols, rows)
+	var chain, copies []Screen
+	for i := range 200 {
+		changed := i % rows
+		delta := ScreenDelta{Cols: cols, Rows: rows, Cursor: Cursor{Col: i % cols},
+			Updates: []RowUpdate{{Row: changed, Cells: textRow(cols, fmt.Sprintf("step %d", i))}}}
+		next, err := current.Apply(delta)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for row := range next.Cells {
+			if shared := &next.Cells[row][0] == &current.Cells[row][0]; shared != (row != changed) {
+				t.Fatalf("step %d row %d: shared %t", i, row, shared)
+			}
+		}
+		if next.Equal(current) {
+			t.Fatalf("step %d compared equal to the screen before it", i)
+		}
+		deep := next
+		deep.Cells = make([][]Cell, rows)
+		for row := range deep.Cells {
+			deep.Cells[row] = append([]Cell(nil), next.Cells[row]...)
+		}
+		chain, copies, current = append(chain, next), append(copies, deep), next
+	}
+	for i := range chain {
+		if !chain[i].Equal(copies[i]) {
+			t.Fatalf("screen %d changed after it was made", i)
+		}
 	}
 }
 
@@ -256,6 +295,36 @@ func TestDecodeRowCountsBytes(t *testing.T) {
 		if got[i] != cells[i] {
 			t.Fatalf("cell %d decoded as %+v", i, got[i])
 		}
+	}
+}
+
+// Every truncation reports what io.ReadFull would: EOF between fields,
+// ErrUnexpectedEOF inside one. A row costs its cell slice and nothing per cell.
+func TestDecodeRowTruncationAndAllocations(t *testing.T) {
+	cell := Cell{Char: 'c', Width: 1, FG: Color{Kind: ColorRGB, R: 1, G: 2, B: 3}, BG: Color{Kind: ColorIndexed, Index: 9}, Attrs: AttrBold}
+	encoded := encodeTestRow([]Cell{cell})
+	between := map[int]bool{0: true, 5: true, 6: true, 9: true, 10: true, 11: true} // field starts
+	for n := range encoded {
+		want := io.ErrUnexpectedEOF
+		if between[n] {
+			want = io.EOF
+		}
+		if _, _, err := decodeRow(bufio.NewReader(bytes.NewReader(encoded[:n])), 1); err != want {
+			t.Errorf("%d of %d bytes: %v, want %v", n, len(encoded), err, want)
+		}
+	}
+	const cols = 160
+	row := encodeTestRow(slices.Repeat([]Cell{cell}, cols))
+	source := bytes.NewReader(row)
+	r := bufio.NewReader(source)
+	if allocs := testing.AllocsPerRun(100, func() {
+		source.Reset(row)
+		r.Reset(source)
+		if _, _, err := decodeRow(r, cols); err != nil {
+			t.Fatal(err)
+		}
+	}); allocs > 1 {
+		t.Fatalf("decoding a row made %.0f allocations, want 1", allocs)
 	}
 }
 

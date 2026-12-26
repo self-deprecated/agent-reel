@@ -160,11 +160,20 @@ func (f *fakeTerminal) Close() error {
 	return nil
 }
 
-// hookedWriter delegates to a real store and lets a test replace Commit.
+// hookedWriter delegates to a real store and lets a test replace Commit or
+// watch Record.
 type hookedWriter struct {
 	*visualstore.Store
 	commits atomic.Int64
 	commit  func(n int64, cutoff visualtime.Cutoff, real func(visualtime.Cutoff) error) error
+	record  func(v visualstore.View)
+}
+
+func (w *hookedWriter) Record(v visualstore.View) (bool, error) {
+	if w.record != nil {
+		w.record(v)
+	}
+	return w.Store.Record(v)
 }
 
 func (w *hookedWriter) Commit(cutoff visualtime.Cutoff) error {
@@ -1061,6 +1070,46 @@ func TestTickerCommitsAGrowingBatch(t *testing.T) {
 	if err := s.finish(); err != nil {
 		t.Fatal(err)
 	}
+}
+
+// Screens share unchanged rows, so nothing in the pipeline may write into one
+// after it was recorded.
+func TestRecordedScreensStayUntouched(t *testing.T) {
+	copied := func(s castexport.Screen) castexport.Screen {
+		cells := make([][]castexport.Cell, len(s.Cells))
+		for i := range cells {
+			cells[i] = append([]castexport.Cell(nil), s.Cells[i]...)
+		}
+		s.Cells = cells
+		return s
+	}
+	hook := &hookedWriter{}
+	var recorded, copies []castexport.Screen
+	hook.record = func(v visualstore.View) {
+		recorded, copies = append(recorded, v.Screen), append(copies, copied(v.Screen))
+	}
+	cfg := config(recordingDir(t), 1, testLimits())
+	s := startSession(t, cfg, fakes(newFakeTerminal(20, 4), hook))
+	s.write(castHeader(20, 4))
+	for i := range 60 {
+		s.write(castEvent("0.1", "o", fmt.Sprintf("output %d", i)), castEvent("0.1", "o", fmt.Sprintf("cursor:%d", i%20)), castEvent("0.1", "o", "redraw"))
+		if i%20 == 10 {
+			s.write(castEvent("0.1", "r", fmt.Sprintf("%dx%d", 20+i, 3+i%3)))
+		}
+	}
+	s.write(castEvent("0.1", "x", "0"))
+	if err := s.finish(); err != nil {
+		t.Fatal(err)
+	}
+	if len(recorded) < 120 {
+		t.Fatalf("%d screens recorded", len(recorded))
+	}
+	for i := range recorded {
+		if !recorded[i].Equal(copies[i]) {
+			t.Fatalf("screen %d changed after it was recorded", i)
+		}
+	}
+	verify(t, cfg.Store, loadAck(t, cfg.Acknowledged))
 }
 
 // ---------------------------------------------------------------------------

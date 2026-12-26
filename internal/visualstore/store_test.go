@@ -5,8 +5,10 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"math/rand/v2"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 	"time"
 
@@ -443,6 +445,123 @@ func TestDedup(t *testing.T) {
 	}
 	if stats := s.Stats(); stats.Views != 3 || stats.Rows != 5 || stats.Screens != 2 {
 		t.Fatalf("stats %+v", stats)
+	}
+}
+
+// dump returns every record of the store, in order.
+func dump(t *testing.T, dir string) []string {
+	t.Helper()
+	db := raw(t, dir)
+	var out []string
+	for _, query := range []string{
+		`SELECT id, hash, cols, raw_bytes, payload FROM "rows" ORDER BY id`,
+		`SELECT id, hash, cols, rows, row_ids FROM screens ORDER BY id`,
+		`SELECT first_seq, last_seq, first_at_ns, last_chain, payload FROM view_blocks ORDER BY first_seq`,
+		`SELECT views, events, chain, logical_bytes, source_at_ns FROM progress`,
+	} {
+		rows, err := db.Query(query)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for rows.Next() {
+			var v [5]any
+			if err := rows.Scan(&v[0], &v[1], &v[2], &v[3], &v[4]); err != nil {
+				t.Fatal(err)
+			}
+			out = append(out, fmt.Sprintf("%x", v))
+		}
+		if err := errors.Join(rows.Err(), rows.Close()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return out
+}
+
+// TestRowReuseMatchesFullEncoding records one random history twice: with the
+// last screen's rows reused, and with every row validated, encoded and hashed
+// again. The stored records must be the same. The caller writes into the very
+// rows it recorded before, so reuse by identity instead of content would fail.
+func TestRowReuseMatchesFullEncoding(t *testing.T) {
+	history := func(reuse bool) []string {
+		s, dir := create(t)
+		begin(t, s, 1)
+		rng := rand.New(rand.NewPCG(1, 2))
+		live := screen(16, 4, "a", "b", "c")
+		views := uint64(0)
+		for i := 1; i <= 600; i++ {
+			switch n := rng.IntN(20); {
+			case n == 0: // another geometry, sometimes with the same columns
+				live = screen(16+8*rng.IntN(2), 2+rng.IntN(4), "a", "b")
+			case n == 1: // one row in two places
+				live.Cells[0] = live.Cells[len(live.Cells)-1]
+			case n < 5:
+				live.Cursor.Col = rng.IntN(live.Cols)
+			default: // in place
+				cell := &live.Cells[rng.IntN(live.Rows)][rng.IntN(live.Cols)]
+				cell.Char = rune('a' + rng.IntN(3))
+				cell.FG = castexport.Color{Kind: castexport.ColorIndexed, Index: uint8(rng.IntN(2))}
+			}
+			if !reuse {
+				s.lastRows = nil
+			}
+			p := at(int64(i), visualtime.Time(i))
+			ok, err := s.Record(View{Segment: 1, Point: p, Screen: live})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if ok {
+				views++
+			}
+			if i%50 == 0 {
+				if err := s.Commit(visualtime.Cutoff{Segment: 1, Source: p, Presentations: views}); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+		if err := s.Close(); err != nil {
+			t.Fatal(err)
+		}
+		clean(t, verifyStore(t, dir, nil), StatusIncomplete)
+		return dump(t, dir)
+	}
+	if reused, full := history(true), history(false); !slices.Equal(reused, full) {
+		t.Fatalf("reusing rows changed the stored records (%d and %d)", len(reused), len(full))
+	}
+}
+
+// A recorded row that its owner then breaks in place is still refused.
+func TestReusedRowIsRevalidatedAfterAChange(t *testing.T) {
+	s, _ := create(t)
+	begin(t, s, 1)
+	live := screen(16, 4, "ok")
+	if _, err := s.Record(View{Segment: 1, Point: at(1, 0), Screen: live}); err != nil {
+		t.Fatal(err)
+	}
+	live.Cells[0][15] = castexport.Cell{Char: '漢', Width: 2}
+	if _, err := s.Record(View{Segment: 1, Point: at(2, 1), Screen: live}); err == nil {
+		t.Fatal("a recorded row broken in place was accepted")
+	}
+}
+
+// Recording one changed row costs nothing per unchanged row.
+func TestRecordAllocationsFollowChangedRows(t *testing.T) {
+	const rows = 200
+	s, _ := create(t)
+	if err := s.BeginSegment(1, archive.Geometry{Columns: 16, Rows: rows}, "exact"); err != nil {
+		t.Fatal(err)
+	}
+	frames := []castexport.Screen{screen(16, rows, "-"), screen(16, rows, "|")}
+	line := int64(0)
+	record := func() {
+		line++
+		if ok, err := s.Record(View{Segment: 1, Point: at(line, visualtime.Time(line)), Screen: frames[line%2]}); err != nil || !ok {
+			t.Fatalf("view %d: %v %v", line, ok, err)
+		}
+	}
+	record()
+	record()
+	if allocs := testing.AllocsPerRun(100, record); allocs > rows/4 {
+		t.Fatalf("one changed row of %d made %.0f allocations", rows, allocs)
 	}
 }
 
