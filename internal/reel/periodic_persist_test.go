@@ -43,6 +43,7 @@ func (o *periodicPersistObserver) finish()                    { o.once.Do(func()
 func (o *periodicPersistObserver) Stop(context.Context) error { o.stopCalls.Add(1); return o.Err() }
 
 func TestPeriodicArchivePersistFailureMustRetainHolderOwnership(t *testing.T) {
+	setHolderHealth(t, 250*time.Millisecond)
 	store := testStore(t)
 	state, err := store.create(fakeTarget("periodic-persistence-failure"))
 	if err != nil {

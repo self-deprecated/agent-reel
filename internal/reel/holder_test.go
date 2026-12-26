@@ -3,6 +3,8 @@ package reel
 import (
 	"context"
 	"errors"
+	"net"
+	"path/filepath"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -24,7 +26,10 @@ type stopOutcomeObserver struct {
 	stopError      error
 	completeOnStop bool
 	stopCalls      atomic.Int32
+	errCalls       atomic.Int32
 }
+
+func (o *stopOutcomeObserver) Err() error { o.errCalls.Add(1); return o.fakeObserver.Err() }
 
 func (o *stopOutcomeObserver) Stop(context.Context) error {
 	o.stopCalls.Add(1)
@@ -34,6 +39,15 @@ func (o *stopOutcomeObserver) Stop(context.Context) error {
 	return o.stopError
 }
 func (o *stopOutcomeObserver) complete() { o.once.Do(func() { close(o.done) }) }
+
+// setHolderHealth changes the health tick of the holders this test starts; call
+// it before startTestHolder, whose cleanup ends the holder first.
+func setHolderHealth(t *testing.T, d time.Duration) {
+	t.Helper()
+	old := holderHealth
+	holderHealth = d
+	t.Cleanup(func() { holderHealth = old })
+}
 
 func startTestHolder(t *testing.T, observer *stopOutcomeObserver) (*Store, State, string, <-chan error) {
 	t.Helper()
@@ -96,7 +110,7 @@ func expectHolderListening(t *testing.T, dir string, finished <-chan error) {
 	select {
 	case err := <-finished:
 		t.Fatalf("holder exited without completed explicit stop: %v", err)
-	case <-time.After(550 * time.Millisecond): // more than two periodic refreshes
+	case <-time.After(2*holderHealth + 50*time.Millisecond): // more than two periodic refreshes
 	}
 	if _, err := call(dir, "status"); err != nil {
 		t.Fatal("holder no longer accepts status", err)
@@ -136,6 +150,7 @@ func TestHolderExitsAfterOneCompletedStopError(t *testing.T) {
 }
 
 func TestHolderRetainsTimedOutObserverThenExitsOnDelayedDone(t *testing.T) {
+	setHolderHealth(t, 250*time.Millisecond)
 	observer := &stopOutcomeObserver{fakeObserver: &fakeObserver{done: make(chan struct{})}, stopError: context.DeadlineExceeded}
 	store, state, dir, finished := startTestHolder(t, observer)
 	response, err := call(dir, "stop")
@@ -164,6 +179,7 @@ func TestHolderRetainsTimedOutObserverThenExitsOnDelayedDone(t *testing.T) {
 }
 
 func TestHolderPauseOrUnsolicitedDeathDoesNotRequestExit(t *testing.T) {
+	setHolderHealth(t, 250*time.Millisecond)
 	for _, mode := range []string{"pause", "pause-error", "unsolicited"} {
 		t.Run(mode, func(t *testing.T) {
 			failure := errors.New("observer failed")
@@ -210,4 +226,137 @@ func TestHolderPauseOrUnsolicitedDeathDoesNotRequestExit(t *testing.T) {
 			expectHolderExit(t, finished)
 		})
 	}
+}
+
+// With the health tick out of reach, only the observer's end can wake the
+// holder: it records the interruption, and exits after a stop that timed out.
+func TestHolderWakesOnObserverEndWithoutHealthTick(t *testing.T) {
+	setHolderHealth(t, time.Hour)
+	t.Run("unsolicited", func(t *testing.T) {
+		observer := &stopOutcomeObserver{fakeObserver: &fakeObserver{done: make(chan struct{})}, completeOnStop: true}
+		store, state, dir, finished := startTestHolder(t, observer)
+		observer.complete()
+		deadline := time.Now().Add(3 * time.Second)
+		for {
+			stored, err := store.read(state.ID) // never a command, which would refresh
+			if err == nil && stored.Status == "interrupted" {
+				expectInterruptedEvidence(t, stored, "observer ended without requested pause/stop", true)
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("observer end not recorded: %+v %v", stored, err)
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		// The released observer's closed Done must not keep the loop awake.
+		calls := observer.errCalls.Load()
+		time.Sleep(50 * time.Millisecond)
+		if n := observer.errCalls.Load(); n != calls {
+			t.Fatalf("released observer read %d more times", n-calls)
+		}
+		if _, err := call(dir, "stop"); err == nil {
+			t.Fatal("interrupted stop fabricated success")
+		}
+		expectHolderExit(t, finished)
+	})
+	t.Run("pending stop", func(t *testing.T) {
+		observer := &stopOutcomeObserver{fakeObserver: &fakeObserver{done: make(chan struct{})}, stopError: &shutdownPending{context.DeadlineExceeded}}
+		_, _, dir, finished := startTestHolder(t, observer)
+		if _, err := call(dir, "stop"); err == nil {
+			t.Fatal("pending stop reported completion")
+		}
+		observer.complete()
+		expectHolderExit(t, finished)
+	})
+}
+
+// An idle holder reads its observer once per health tick, not more. Load can
+// only make it read less often, except for one tick already due at the start.
+func TestIdleHolderWakesOncePerHealthTick(t *testing.T) {
+	observer := &stopOutcomeObserver{fakeObserver: &fakeObserver{done: make(chan struct{})}, completeOnStop: true}
+	_, _, dir, finished := startTestHolder(t, observer)
+	began, calls := time.Now(), observer.errCalls.Load()
+	time.Sleep(2200 * time.Millisecond)
+	reads, limit := observer.errCalls.Load()-calls, int32(time.Since(began)/holderHealth)+2
+	if reads < 1 || reads > limit {
+		t.Fatalf("idle holder read its observer %d times in %s, want 1 to %d", reads, time.Since(began), limit)
+	}
+	if _, err := call(dir, "stop"); err != nil {
+		t.Fatal(err)
+	}
+	expectHolderExit(t, finished)
+}
+
+func TestHolderSurvivesClientsThatSendNothing(t *testing.T) {
+	observer := &stopOutcomeObserver{fakeObserver: &fakeObserver{done: make(chan struct{})}, completeOnStop: true}
+	_, _, dir, finished := startTestHolder(t, observer)
+	for range 100 {
+		conn, err := net.Dial("unix", filepath.Join(dir, "control.sock"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = conn.Close()
+	}
+	if state, err := call(dir, "status"); err != nil || state.Status != "recording" {
+		t.Fatalf("status after empty connections: %+v %v", state, err)
+	}
+	if _, err := call(dir, "stop"); err != nil {
+		t.Fatal(err)
+	}
+	expectHolderExit(t, finished)
+}
+
+// stopAccepting must end the goroutine and close what it holds, whichever of
+// its three waits it is in.
+func TestAcceptControlLeavesNothingBehind(t *testing.T) {
+	listen := func(t *testing.T) (net.Listener, string) {
+		path := filepath.Join(testStore(t).Root, "c.sock")
+		ln, err := net.Listen("unix", path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return ln, path
+	}
+	ended := func(t *testing.T, stop func()) {
+		t.Helper()
+		done := make(chan struct{})
+		go func() { stop(); close(done) }()
+		select {
+		case <-done:
+		case <-time.After(3 * time.Second):
+			t.Fatal("accept goroutine still running")
+		}
+	}
+	t.Run("accepting", func(t *testing.T) {
+		ln, path := listen(t)
+		_, stop := acceptControl(ln)
+		ended(t, stop)
+		if conn, err := net.Dial("unix", path); err == nil {
+			_ = conn.Close()
+			t.Fatal("listener still open")
+		}
+	})
+	t.Run("connection not taken", func(t *testing.T) {
+		ln, path := listen(t)
+		_, stop := acceptControl(ln)
+		conn, err := net.Dial("unix", path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.Close()
+		ended(t, stop)
+		_ = conn.SetReadDeadline(time.Now().Add(3 * time.Second))
+		if _, err = conn.Read(make([]byte, 1)); err == nil || isTimeout(err) {
+			t.Fatalf("untaken connection left open: %v", err)
+		}
+	})
+	t.Run("listener failed", func(t *testing.T) {
+		ln, _ := listen(t)
+		accepts, stop := acceptControl(ln)
+		_ = ln.Close()
+		if a := <-accepts; !errors.Is(a.err, net.ErrClosed) || a.conn != nil {
+			t.Fatalf("listener failure not reported: %+v", a)
+		}
+		ended(t, stop)
+	})
 }
