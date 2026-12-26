@@ -3,6 +3,7 @@ package reel
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -370,5 +371,115 @@ func TestSealedFeedAndActivityStatus(t *testing.T) {
 	after := sealedDifferentialEntries(t, g.root)
 	if strings.Join(before, "\n") != strings.Join(after, "\n") {
 		t.Fatalf("read changed entries: %v %v", before, after)
+	}
+}
+
+// locateNames is every file name in entries that either template maps to id:
+// the definition libraryLocate's search must agree with.
+func locateNames(t *testing.T, entries []os.DirEntry, id string, templates ...string) []string {
+	t.Helper()
+	var names []string
+	for _, entry := range entries {
+		if strings.HasPrefix(entry.Name(), ".") || len(entry.Name()) > 206 || reservedRecordingName(entry.Name()) {
+			continue
+		}
+		for _, tpl := range templates {
+			re, e := sealNameRegexp(tpl)
+			if e != nil {
+				t.Fatal(e)
+			}
+			if match := re.FindStringSubmatch(entry.Name()); match != nil && match[1] == id {
+				names = append(names, entry.Name())
+				break
+			}
+		}
+	}
+	return names
+}
+
+func TestLocateAgreesWithEveryTemplate(t *testing.T) {
+	templates := []string{"{id}", "{target}{id}", "{id}{target}", "{target}{id}{backend}", "abc{id}", "{id}abc", "{id}.areel", "{date}-{time}-{backend}-{target}-{id}", "x.{id}", strings.Repeat("f", 168) + "{id}"}
+	a, b := strings.Repeat("a", 32), "0123456789abcdef0123456789abcdef"
+	shifted := b[1:] + "0" // overlaps b when a hex digit follows it
+	ids := []string{a, b, shifted, strings.Repeat("c", 32)}
+	var names []string
+	for _, id := range []string{a, b} {
+		names = append(names, id+".areel", "work"+id+".areel", id+"work.areel", "work"+id+"tmux.areel", "abc"+id+".areel", id+"abc.areel", id+".areel.areel",
+			"2026-09-24-010203-tmux-work-"+id+".areel", "x."+id+".areel", strings.Repeat("f", 168)+id+".areel", strings.Repeat("f", 169)+id+".areel",
+			"."+id+".areel", id, id+".areel.bak", strings.ToUpper(id)+".areel")
+	}
+	// A target can hold another recording's ID or more hex digits.
+	names = append(names, a+b+".areel", b+a+".areel", b+"0.areel", a+"-"+b+".areel", "config.json", "seal.lock", "notes.areel")
+	for _, launchTemplate := range []string{"", "{target}{id}", "{id}abc"} {
+		for _, tpl := range templates {
+			root := t.TempDir()
+			if e := os.Chmod(root, 0700); e != nil {
+				t.Fatal(e)
+			}
+			for _, id := range ids {
+				searched := []string{tpl}
+				if launchTemplate != "" {
+					dir := filepath.Join(root, "recordings", id)
+					if e := os.MkdirAll(dir, 0700); e != nil {
+						t.Fatal(e)
+					}
+					if e := os.WriteFile(filepath.Join(dir, "launch.json"), []byte(`{"sealName":"`+launchTemplate+`"}`), 0600); e != nil {
+						t.Fatal(e)
+					}
+					searched = append(searched, launchTemplate)
+				}
+				// One name at a time, so ambiguity hides no disagreement.
+				for _, name := range names {
+					path := filepath.Join(root, name)
+					if e := os.WriteFile(path, nil, 0600); e != nil {
+						t.Fatal(e)
+					}
+					entries, e := os.ReadDir(root)
+					if e != nil {
+						t.Fatal(e)
+					}
+					want := locateNames(t, entries, id, searched...)
+					loc, e := libraryLocate(root, id, newLibraryGuard(withSealName(context.Background(), tpl)))
+					if e != nil || (loc.Kind == "sealed") != (len(want) == 1) || len(want) == 1 && loc.Name != want[0] {
+						t.Fatalf("template %q launch %q id %s name %q: %+v %v, want %v", tpl, launchTemplate, id, name, loc, e, want)
+					}
+					if e = os.Remove(path); e != nil {
+						t.Fatal(e)
+					}
+				}
+			}
+		}
+	}
+}
+
+// A template match allocates its captures, so matching other recordings' names
+// shows as allocations that grow with the library.
+func TestLocateSkipsOtherRecordings(t *testing.T) {
+	tpl := "{date}-{target}-{id}"
+	root, id, ctx := locateFixture(t, tpl)
+	if e := os.WriteFile(filepath.Join(root, "2026-09-24-work-"+id+".areel"), nil, 0600); e != nil {
+		t.Fatal(e)
+	}
+	allocs := func() float64 {
+		entries, e := os.ReadDir(root)
+		if e != nil {
+			t.Fatal(e)
+		}
+		g := newLibraryGuard(ctx)
+		g.rootEntries = entries
+		return testing.AllocsPerRun(20, func() {
+			if loc, e := libraryLocate(root, id, g); e != nil || loc.Kind != "sealed" {
+				t.Fatalf("%+v %v", loc, e)
+			}
+		})
+	}
+	alone := allocs()
+	for i := range 500 {
+		if e := os.WriteFile(filepath.Join(root, fmt.Sprintf("2026-09-24-work-%032x.areel", i)), nil, 0600); e != nil {
+			t.Fatal(e)
+		}
+	}
+	if among := allocs(); among > alone+100 {
+		t.Fatalf("%v allocations alone, %v among 500 other recordings", alone, among)
 	}
 }

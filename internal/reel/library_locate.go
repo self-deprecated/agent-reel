@@ -94,6 +94,11 @@ func libraryLocate(root, id string, g *libraryGuard) (recordingLocation, error) 
 			}
 		}
 		for _, entry := range entries {
+			// Every template captures the ID verbatim, so a name without it
+			// cannot match either expression.
+			if !strings.Contains(entry.Name(), id) {
+				continue
+			}
 			if strings.HasPrefix(entry.Name(), ".") || len(entry.Name()) > 206 || reservedRecordingName(entry.Name()) {
 				continue
 			}
