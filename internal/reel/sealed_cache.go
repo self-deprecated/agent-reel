@@ -1,6 +1,7 @@
 package reel
 
 import (
+	"math/rand/v2"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -9,57 +10,78 @@ import (
 )
 
 // sealedEntryBytes is the accounted fixed cost of one retained value: its
-// stamps, map slot and struct.
+// stamp, map slot and struct.
 const sealedEntryBytes = 1 << 10
+
+// sealedAgeMax bounds how long a value is served without authenticating its
+// file again: a change no stamp shows, such as silent disk corruption, is
+// noticed within it. Each value lives a random half to whole of it, so values
+// read together do not expire together.
+const sealedAgeMax = 10 * time.Minute
 
 // sealedCache keeps values derived only from a sealed file's content across
 // the requests of one library server, keyed by recording ID. seal.Open
-// authenticated the file for one lstat identity, so a value holds exactly as
-// long as that identity does (the listCache rule): every hit lstats the file
-// (dev, ino, size, mode, owner, mtime, ctime) and the absence of its journal
-// siblings again, and any difference reads the file afresh. Failures are never
-// retained.
+// authenticated the file for one lstat identity, so a value holds as long as
+// that identity does (the listCache rule), and for at most sealedAgeMax: every
+// hit lstats the file (dev, ino, size, mode, owner, mtime, ctime) and the
+// absence of its journal siblings again, and any difference reads the file
+// afresh. Failures are never retained.
 //
-// Values are shared between callers, which must copy what they hand out.
+// Values are shared between callers, so V must be immutable: strings, numbers
+// and structs of them, never a pointer, slice or map.
 type sealedCache[V any] struct {
 	mu                   sync.Mutex
 	entries              map[string]sealedEntry[V]
 	bytes                int
 	maxEntries, maxBytes int
 
-	grace   time.Duration
+	grace time.Duration
+	// wallNow has no monotonic reading: Go would compare those instead and hide
+	// a wall clock that was set back. running is never set back, so sealedAgeMax
+	// holds even then.
 	wallNow func() time.Time
+	running func() time.Duration
+	stamp   func(path string) (fileStamp, bool)
 
 	hits   atomic.Int64
 	misses atomic.Int64
 }
 type sealedEntry[V any] struct {
-	value    V
-	size     int
-	stamps   []fileStamp // the file first
-	cachedAt time.Time
+	value             V
+	size              int
+	stamp             fileStamp
+	cachedAt, expires time.Time
+	expiresRunning    time.Duration
 }
 
 func newSealedCache[V any](entries, bytes int) *sealedCache[V] {
-	return &sealedCache[V]{entries: map[string]sealedEntry[V]{}, maxEntries: entries, maxBytes: bytes, grace: listCacheGraceDefault, wallNow: time.Now}
+	made := time.Now()
+	return &sealedCache[V]{entries: map[string]sealedEntry[V]{}, maxEntries: entries, maxBytes: bytes, grace: listCacheGraceDefault,
+		wallNow: func() time.Time { return time.Now().Round(0) },
+		running: func() time.Duration { return time.Since(made) },
+		stamp:   sealedStamp}
 }
 
-// sealedStamps stamps a sealed file and its absent journal siblings. It
-// refuses a file with a sibling, as seal.Open does.
-func sealedStamps(path string) ([]fileStamp, bool) {
+// sealedStamp stamps a sealed file. Like seal.Open it refuses a file with a
+// journal sibling.
+func sealedStamp(path string) (fileStamp, bool) {
 	file, ok := stampPath(path)
 	if !ok || file.absent {
-		return nil, false
+		return fileStamp{}, false
 	}
-	stamps := append(make([]fileStamp, 0, 1+len(visualstore.SealedSiblings)), file)
 	for _, suffix := range visualstore.SealedSiblings {
-		sibling, ok := stampPath(path + suffix)
-		if !ok || !sibling.absent {
-			return nil, false
+		if sibling, ok := stampPath(path + suffix); !ok || !sibling.absent {
+			return fileStamp{}, false
 		}
-		stamps = append(stamps, sibling)
 	}
-	return stamps, true
+	return file, true
+}
+
+// unchanged stamps old's file again and compares; librarySame also requires
+// that the user still owns it.
+func (c *sealedCache[V]) unchanged(old fileStamp) bool {
+	now, ok := c.stamp(old.path)
+	return ok && librarySame(old.info, now.info) && old.ctime.Equal(now.ctime)
 }
 
 // load returns the value retained for the sealed file of recording id at path,
@@ -72,29 +94,31 @@ func (c *sealedCache[V]) load(id, path string, read func() (V, int, error)) (V, 
 		value, _, err := read()
 		return value, err
 	}
-	started := c.wallNow()
-	if value, ok := c.lookup(id, path, started); ok {
+	started, running := c.wallNow(), c.running()
+	if value, ok := c.lookup(id, path, started, running); ok {
 		c.hits.Add(1)
 		return value, nil
 	}
 	c.misses.Add(1)
-	stamps, stamped := sealedStamps(path)
+	stamp, stamped := c.stamp(path)
 	value, size, err := read()
-	if err != nil || !stamped || !stampsSafeToCache(stamps, started, c.grace) || !stampsMatch(stamps) {
+	if err != nil || !stamped || !stampsSafeToCache([]fileStamp{stamp}, started, c.grace) || !c.unchanged(stamp) {
 		return value, err
 	}
-	c.store(id, sealedEntry[V]{value: value, size: size + sealedEntryBytes + len(stamps)*len(path), stamps: stamps, cachedAt: started})
+	life := sealedAgeMax/2 + rand.N(sealedAgeMax/2)
+	c.store(id, sealedEntry[V]{value: value, size: size + sealedEntryBytes + len(path), stamp: stamp, cachedAt: started, expires: started.Add(life), expiresRunning: running + life})
 	return value, nil
 }
 
-func (c *sealedCache[V]) lookup(id, path string, wall time.Time) (value V, ok bool) {
+func (c *sealedCache[V]) lookup(id, path string, wall time.Time, running time.Duration) (value V, ok bool) {
 	c.mu.Lock()
 	entry, ok := c.entries[id]
 	c.mu.Unlock()
 	if !ok {
 		return value, false
 	}
-	if entry.stamps[0].path != path || wall.Before(entry.cachedAt) || !stampsMatch(entry.stamps) {
+	aged := wall.Before(entry.cachedAt) || !wall.Before(entry.expires) || running >= entry.expiresRunning
+	if aged || entry.stamp.path != path || !c.unchanged(entry.stamp) {
 		c.mu.Lock()
 		c.drop(id)
 		c.mu.Unlock()
