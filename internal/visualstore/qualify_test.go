@@ -9,7 +9,6 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -1106,26 +1105,55 @@ func TestWALDamageAfterCommit(t *testing.T) {
 	}
 }
 
-// countdown is a context whose Err starts returning Canceled after a fixed
-// number of calls, so cancellation lands deterministically mid-operation.
-type countdown struct {
+// cancelAt is a cancellable context that is cancelled by its nth check from one
+// function of this package, asked directly or through the budget. database/sql
+// asks too, from a goroutine per query and at times of its own, so a count of
+// every call lands somewhere else in every run.
+type cancelAt struct {
 	context.Context
-	left  atomic.Int64
-	calls atomic.Int64
+	cancel context.CancelFunc
+	check  string
+	left   atomic.Int64
+	after  atomic.Int64 // checks of this package once cancelled
 }
 
-func newCountdown(n int64) *countdown {
-	c := &countdown{Context: context.Background()}
-	c.left.Store(n)
+func newCancelAt(check string, nth int64) *cancelAt {
+	ctx, cancel := context.WithCancel(context.Background())
+	c := &cancelAt{Context: ctx, cancel: cancel, check: check}
+	c.left.Store(nth)
 	return c
 }
 
-func (c *countdown) Err() error {
-	c.calls.Add(1)
-	if c.left.Add(-1) < 0 {
-		return context.Canceled
+func (c *cancelAt) Err() error {
+	var pc [8]uintptr
+	frames := runtime.CallersFrames(pc[:runtime.Callers(2, pc[:])])
+	f, more := frames.Next()
+	for more && strings.Contains(f.Function, ".(*budget).") {
+		f, more = frames.Next()
 	}
-	return nil
+	if strings.Contains(f.Function, "/visualstore.") {
+		if c.Context.Err() != nil {
+			c.after.Add(1)
+		} else if strings.HasSuffix(f.Function, "."+c.check) && c.left.Add(-1) == 0 {
+			c.cancel()
+		}
+	}
+	return c.Context.Err()
+}
+
+// stopped fails unless the cancellation was reached and ended the operation at
+// that check.
+func (c *cancelAt) stopped(t *testing.T, err error) {
+	t.Helper()
+	if n := c.left.Load(); n > 0 {
+		t.Fatalf("%s never made its check: %d more expected (%v)", c.check, n, err)
+	}
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancelled in %s: %v", c.check, err)
+	}
+	if n := c.after.Load(); n != 0 {
+		t.Fatalf("%d checks after the cancellation in %s", n, c.check)
+	}
 }
 
 // manyViews builds a store with n distinct views, an event every tenth view and
@@ -1166,43 +1194,59 @@ func manyViews(t *testing.T, n int64) string {
 // context's own, the report is unverified, and the salvage destination is left
 // marked aborted — a clean store that is never presented as a finished salvage.
 func TestCancellation(t *testing.T) {
-	dir := manyViews(t, 300)
+	const views = 300
+	dir := manyViews(t, views)
 	defer func(every int) { salvageCommitEvery = every }(salvageCommitEvery)
 	salvageCommitEvery = 64
-	probe := newCountdown(math.MaxInt64)
-	if _, err := Verify(probe, dir, nil, DefaultLimits()); err != nil {
+	// Not cancelled, both finish: the refusals below are the cancellation's.
+	if _, err := Verify(context.Background(), dir, nil, DefaultLimits()); err != nil {
 		t.Fatal(err)
 	}
-	ctx := newCountdown(probe.calls.Load() / 2)
-	rep, err := Verify(ctx, dir, nil, DefaultLimits())
-	if !errors.Is(err, context.Canceled) || rep.Status != StatusUnverified || rep.Work == 0 {
-		t.Fatalf("cancelled Verify: %v %+v", err, rep)
+	if out, err := Salvage(context.Background(), dir, filepath.Join(t.TempDir(), "whole"), DefaultLimits()); err != nil || out.Status != SalvageComplete {
+		t.Fatalf("whole salvage: %v %+v", err, out)
 	}
-
-	probe = newCountdown(math.MaxInt64)
-	if out, err := Salvage(probe, dir, filepath.Join(t.TempDir(), "probe"), DefaultLimits()); err != nil || out.Status != SalvageComplete {
-		t.Fatalf("probe salvage: %v %+v", err, out)
-	}
-	// Format 2 authenticates a whole source block before yielding its first
-	// view, moving more work ahead of destination commits. Pin the late case
-	// near the measured end instead of assuming four fifths reaches a commit.
-	// Every 64 records still commit, and the late case must retain that content
-	// while leaving the destination marked aborted.
-	total := probe.calls.Load()
+	// viewWalk checks once per block and twice per view of this one-block store,
+	// so its last view is reached only if none of those checks is missing.
+	const walked = 1 + 2*views
 	for _, c := range []struct {
-		name      string
-		after     int64
-		committed bool
+		name, check string
+		nth         int64
 	}{
-		{"early", total / 5, false},
-		{"middle", total * 3 / 5, false},
-		{"late", total - 32, true},
+		{"early", "integrity", 2},
+		{"middle", "viewWalk", walked},
+		{"late", "completion", 1},
 	} {
-		t.Run(c.name, func(t *testing.T) {
-			ctx := newCountdown(c.after)
+		t.Run("Verify/"+c.name, func(t *testing.T) {
+			ctx := newCancelAt(c.check, c.nth)
+			defer ctx.cancel()
+			rep, err := Verify(ctx, dir, nil, DefaultLimits())
+			ctx.stopped(t, err)
+			if rep.Status != StatusUnverified || rep.Work == 0 {
+				t.Fatalf("cancelled Verify: %v %+v", err, rep)
+			}
+		})
+	}
+	// Early is while the source is verified, before anything is copied. Middle
+	// and late are records being copied, 64 to a commit. The last check is the
+	// one before the destination is marked complete: everything is committed.
+	const records = views + views/10 + views/25
+	for _, c := range []struct {
+		name, check string
+		nth         int64
+		low, high   int64 // committed views
+	}{
+		{"early", "viewWalk", walked, 0, 0},
+		{"middle", "apply", records / 2, 1, views / 2},
+		{"late", "apply", records, views / 2, views - 1},
+		{"last", "finish", 1, views, views},
+	} {
+		t.Run("Salvage/"+c.name, func(t *testing.T) {
+			ctx := newCancelAt(c.check, c.nth)
+			defer ctx.cancel()
 			dst := filepath.Join(t.TempDir(), "salvaged")
 			out, err := Salvage(ctx, dir, dst, DefaultLimits())
-			if !errors.Is(err, context.Canceled) || out.Status != SalvageAborted || !out.Created {
+			ctx.stopped(t, err)
+			if out.Status != SalvageAborted || !out.Created {
 				t.Fatalf("cancelled Salvage: %v %+v", err, out)
 			}
 			rep := verifyStore(t, dst, nil)
@@ -1210,10 +1254,10 @@ func TestCancellation(t *testing.T) {
 			if rep.SalvageStatus != SalvageAborted {
 				t.Fatalf("a cancelled salvage is marked %q", rep.SalvageStatus)
 			}
-			if c.committed && rep.Counts.Views == 0 {
-				t.Fatal("a late cancellation left no committed content to prove the aborted mark")
+			if n := rep.Counts.Views; n < c.low || n > c.high {
+				t.Fatalf("%d views committed, want %d..%d", n, c.low, c.high)
 			}
-			t.Logf("cancelled after %d of %d checks: %d views committed, marked %s", ctx.calls.Load(), probe.calls.Load(), rep.Counts.Views, rep.SalvageStatus)
+			t.Logf("cancelled in %s: %d views committed, marked %s", c.check, rep.Counts.Views, rep.SalvageStatus)
 		})
 	}
 	// A work limit aborts the same way.
