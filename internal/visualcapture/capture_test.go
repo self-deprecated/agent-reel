@@ -160,11 +160,20 @@ func (f *fakeTerminal) Close() error {
 	return nil
 }
 
-// hookedWriter delegates to a real store and lets a test replace Commit.
+// hookedWriter delegates to a real store and lets a test replace Commit or
+// watch Record.
 type hookedWriter struct {
 	*visualstore.Store
 	commits atomic.Int64
 	commit  func(n int64, cutoff visualtime.Cutoff, real func(visualtime.Cutoff) error) error
+	record  func(v visualstore.View)
+}
+
+func (w *hookedWriter) Record(v visualstore.View) (bool, error) {
+	if w.record != nil {
+		w.record(v)
+	}
+	return w.Store.Record(v)
 }
 
 func (w *hookedWriter) Commit(cutoff visualtime.Cutoff) error {
@@ -986,6 +995,121 @@ func TestHungHelperIsAPlainFailure(t *testing.T) {
 		t.Fatalf("the clock acknowledged past the prefix: %+v then %+v", clockBefore, clockAfter)
 	}
 	matches(t, loadAck(t, cfg.Acknowledged), snapshot(t, cfg.Store))
+}
+
+// ---------------------------------------------------------------------------
+// Batch growth: a fast source shares syncs, within the flush age
+
+func TestBatchDue(t *testing.T) {
+	limits := Defaults()
+	const fresh, aged = 0, 500 * time.Millisecond
+	for _, tc := range []struct {
+		name    string
+		records int
+		age     time.Duration
+		logical int64
+		want    bool
+	}{
+		{"below the count", 255, time.Hour, 0, false},
+		{"at the count after a quiet spell", 256, aged, 0, true},
+		{"at the count right after a commit", 256, fresh, 0, false},
+		{"below the cap right after a commit", 4095, fresh, 0, false},
+		{"at the cap", 4096, fresh, 0, true},
+		{"logical flush ignores wall time", 256, fresh, limits.FlushAge.Nanoseconds(), true},
+	} {
+		c := &Capture{limits: limits, uncommitted: tc.records, committedAt: time.Now().Add(-tc.age), flushEvery: tc.logical}
+		if tc.age == fresh {
+			c.committedAt = time.Now().Add(time.Hour) // no scheduling delay ages it
+		}
+		if got := c.batchDue(); got != tc.want {
+			t.Errorf("%s: due %t, want %t", tc.name, got, tc.want)
+		}
+	}
+}
+
+// A burst commits once per catchupBatches*BatchRecords records, and the exit
+// commits the rest: the ticker and the batch age are far away.
+func TestBurstSharesCommits(t *testing.T) {
+	limits := testLimits()
+	limits.BatchRecords = 4
+	cfg := config(recordingDir(t), 1, limits)
+	hook := &hookedWriter{}
+	s := startSession(t, cfg, fakes(newFakeTerminal(20, 4), hook))
+	s.write(castHeader(20, 4))
+	const events = 3*catchupBatches*4 + 10
+	for i := range events {
+		s.write(castEvent("0.001", "o", fmt.Sprintf("event %d", i)))
+	}
+	waitFor(t, "the full batches", func() bool { return s.c.Stats().Views == events-10+1 })
+	s.write(castEvent("0.001", "x", "0"))
+	if err := s.finish(); err != nil {
+		t.Fatal(err)
+	}
+	if got := hook.commits.Load(); got != 1+3+1 {
+		t.Fatalf("%d commits, want the header, 3 full batches and the exit", got)
+	}
+	ack := loadAck(t, cfg.Acknowledged)
+	matches(t, ack, snapshot(t, cfg.Store))
+	if rep := verify(t, cfg.Store, ack); rep.Counts.Views != events+1 {
+		t.Fatalf("verified %d views, want %d", rep.Counts.Views, events+1)
+	}
+}
+
+// A burst that stops short of its batch is committed by the ticker, not held
+// for more records.
+func TestTickerCommitsAGrowingBatch(t *testing.T) {
+	limits := testLimits()
+	limits.BatchRecords, limits.FlushAge = 4, 200*time.Millisecond
+	s := startSession(t, config(recordingDir(t), 1, limits), fakes(newFakeTerminal(20, 4), nil))
+	s.write(castHeader(20, 4))
+	for i := range 6 {
+		s.write(castEvent("0.001", "o", fmt.Sprintf("event %d", i)))
+	}
+	waitFor(t, "the ticker commit", func() bool { return s.c.Stats().Views == 7 })
+	s.write(castEvent("0.001", "x", "0"))
+	if err := s.finish(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// Screens share unchanged rows, so nothing in the pipeline may write into one
+// after it was recorded.
+func TestRecordedScreensStayUntouched(t *testing.T) {
+	copied := func(s castexport.Screen) castexport.Screen {
+		cells := make([][]castexport.Cell, len(s.Cells))
+		for i := range cells {
+			cells[i] = append([]castexport.Cell(nil), s.Cells[i]...)
+		}
+		s.Cells = cells
+		return s
+	}
+	hook := &hookedWriter{}
+	var recorded, copies []castexport.Screen
+	hook.record = func(v visualstore.View) {
+		recorded, copies = append(recorded, v.Screen), append(copies, copied(v.Screen))
+	}
+	cfg := config(recordingDir(t), 1, testLimits())
+	s := startSession(t, cfg, fakes(newFakeTerminal(20, 4), hook))
+	s.write(castHeader(20, 4))
+	for i := range 60 {
+		s.write(castEvent("0.1", "o", fmt.Sprintf("output %d", i)), castEvent("0.1", "o", fmt.Sprintf("cursor:%d", i%20)), castEvent("0.1", "o", "redraw"))
+		if i%20 == 10 {
+			s.write(castEvent("0.1", "r", fmt.Sprintf("%dx%d", 20+i, 3+i%3)))
+		}
+	}
+	s.write(castEvent("0.1", "x", "0"))
+	if err := s.finish(); err != nil {
+		t.Fatal(err)
+	}
+	if len(recorded) < 120 {
+		t.Fatalf("%d screens recorded", len(recorded))
+	}
+	for i := range recorded {
+		if !recorded[i].Equal(copies[i]) {
+			t.Fatalf("screen %d changed after it was recorded", i)
+		}
+	}
+	verify(t, cfg.Store, loadAck(t, cfg.Acknowledged))
 }
 
 // ---------------------------------------------------------------------------

@@ -38,7 +38,8 @@ const helperStartTimeout = 10 * time.Second
 
 // Limits bound the pipeline. LineBytes is the longest accepted cast line,
 // QueueBytes the reader's block queue, BatchRecords the accepted records that
-// force a commit, FlushAge the commit ticker and StallAge the watchdog.
+// ask for a commit (see batchDue), FlushAge the commit ticker and StallAge the
+// watchdog.
 type Limits struct {
 	LineBytes, QueueBytes, BatchRecords int
 	FlushAge, StallAge                  time.Duration
@@ -176,6 +177,7 @@ type Capture struct {
 	// Pipeline-goroutine state.
 	current, recorded castexport.Screen
 	uncommitted       int
+	committedAt       time.Time
 	began, exited     bool
 	completed         bool
 
@@ -797,10 +799,29 @@ func (c *Capture) line(raw []byte) error {
 		}
 		return nil
 	}
-	if c.uncommitted >= c.limits.BatchRecords {
+	if c.batchDue() {
 		return c.commit(false)
 	}
 	return nil
+}
+
+// catchupBatches bounds one commit, in units of BatchRecords.
+const catchupBatches = 16
+
+// batchDue reports whether the accepted records are due a commit before the
+// ticker's. BatchRecords are, unless the last commit is less than a quarter of
+// FlushAge old: a source that fast (an import, a backlog, dense output) would
+// spend its time in the syncs of small commits, so its batch grows until that
+// age or catchupBatches. The ticker still bounds how long a record waits.
+//
+// A logical flush keeps the plain count, so its commits depend only on the
+// source and never on wall time.
+func (c *Capture) batchDue() bool {
+	if c.uncommitted < c.limits.BatchRecords {
+		return false
+	}
+	return c.flushEvery > 0 || c.uncommitted >= catchupBatches*c.limits.BatchRecords ||
+		time.Since(c.committedAt) >= c.limits.FlushAge/4
 }
 
 func (c *Capture) record(point visualtime.Point, screen castexport.Screen) (bool, error) {
@@ -881,7 +902,7 @@ func (c *Capture) commit(complete bool) error {
 	if c.onBatch != nil {
 		acknowledged = time.Now()
 	}
-	c.uncommitted = 0
+	c.uncommitted, c.committedAt = 0, time.Now()
 	c.completed = c.completed || complete
 	c.commits.Add(1)
 	c.buffered.Store(false)

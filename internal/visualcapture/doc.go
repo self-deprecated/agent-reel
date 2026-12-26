@@ -8,7 +8,8 @@
 // hands each to visualtime.Clock.Receive, interprets it (castexport readout,
 // fidelity scanning, store records) and then applies it to the clock. It
 // commits on a FlushAge ticker when there is pending work, after BatchRecords
-// accepted records, and immediately at the segment's first line and its exit.
+// accepted records (more while the source outruns the commits, see batchDue),
+// and immediately at the segment's first line and its exit.
 // A watchdog goroutine raises a backlog storage failure when pending work sees
 // no commit for StallAge.
 //

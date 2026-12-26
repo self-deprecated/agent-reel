@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -62,6 +63,7 @@ type Store struct {
 	codec    *codec
 
 	tx            *sql.Tx
+	stmts         map[string]*sql.Stmt // prepared in tx, closed with it
 	pending       int64
 	pendingSince  time.Time
 	pendingViews  []viewblock.View
@@ -91,6 +93,7 @@ type Store struct {
 	haveLast       bool
 	lastScreenHash []byte
 	lastCursor     castexport.Cursor
+	lastRows       []recordedRow
 
 	// durableOther is the committed source end of every segment except the
 	// current one; durableCurrent is the current segment's.
@@ -107,6 +110,15 @@ type Store struct {
 	// named publication boundaries (see faultPoints) and an error it returns is
 	// a publish failure, exactly as if the database had failed there.
 	hook func(point string) error
+}
+
+// recordedRow is one row of the last recorded screen. The cells are the store's
+// own copy: a caller that changes a recorded row in place, or shares it between
+// screens, still gets the new cells validated, encoded and hashed.
+type recordedRow struct {
+	cells []castexport.Cell
+	hash  []byte
+	id    int64
 }
 
 // Publication boundaries a test can fault. They are the points at which a crash
@@ -527,7 +539,22 @@ func (s *Store) begin() error {
 		return s.publishFail(err)
 	}
 	s.tx, s.pendingSince = tx, time.Now()
+	s.stmts = map[string]*sql.Stmt{}
 	return nil
+}
+
+// prepared returns query compiled once per transaction, for the statements that
+// run for every new row and screen.
+func (s *Store) prepared(query string) (*sql.Stmt, error) {
+	if stmt := s.stmts[query]; stmt != nil {
+		return stmt, nil
+	}
+	stmt, err := s.tx.Prepare(query)
+	if err != nil {
+		return nil, s.publishFail(err)
+	}
+	s.stmts[query] = stmt
+	return stmt, nil
 }
 
 func (s *Store) checkPoint(p visualtime.Point) error {
@@ -650,7 +677,8 @@ func (s *Store) CloseSegment(segment int, end visualtime.Point) error {
 // recorded view of this segment: a repeated identical view creates no payload
 // and no presentation record. Rows are content addressed, so one changed row
 // reuses every unaffected row, and an identical screen under a moved cursor
-// reuses the screen and records only a new view.
+// reuses the screen and records only a new view. A row equal to the last
+// recorded screen's row in the same place reuses its checks, hash and id.
 func (s *Store) Record(v View) (bool, error) {
 	if err := s.writable(); err != nil {
 		return false, err
@@ -664,12 +692,21 @@ func (s *Store) Record(v View) (bool, error) {
 	if err := s.checkPoint(v.Point); err != nil {
 		return false, err
 	}
-	if err := validateScreen(v.Screen); err != nil {
+	if err := validateShape(v.Screen); err != nil {
 		return false, err
 	}
-	canonical := make([][]byte, v.Screen.Rows)
+	rows := make([]recordedRow, v.Screen.Rows)
+	canonical := make([][]byte, v.Screen.Rows) // nil for a reused row
 	hashes := make([][]byte, v.Screen.Rows)
 	for i, cells := range v.Screen.Cells {
+		if i < len(s.lastRows) && slices.Equal(cells, s.lastRows[i].cells) {
+			rows[i] = s.lastRows[i]
+			hashes[i] = rows[i].hash
+			continue
+		}
+		if err := validateRow(cells); err != nil {
+			return false, fmt.Errorf("visual screen row %d: %w", i, err)
+		}
 		canonical[i] = castexport.EncodeCells(cells)
 		if len(canonical[i]) > castexport.MaxRowBytes {
 			return false, fmt.Errorf("visual store row %d encodes to %d bytes", i, len(canonical[i]))
@@ -687,6 +724,10 @@ func (s *Store) Record(v View) (bool, error) {
 	}
 	ids := make([]int64, v.Screen.Rows)
 	for i := range canonical {
+		if canonical[i] == nil {
+			ids[i] = rows[i].id
+			continue
+		}
 		id, err := s.resolveRow(hashes[i], canonical[i], v.Screen.Cols)
 		if err != nil {
 			return false, err
@@ -699,6 +740,17 @@ func (s *Store) Record(v View) (bool, error) {
 	}
 	chain := chainHash(s.lastChain, v.Segment, v.Point, screen, v.Screen.Cursor)
 
+	for i, cells := range v.Screen.Cells {
+		if canonical[i] == nil {
+			continue
+		}
+		var own []castexport.Cell // the replaced row's buffer, when there is one
+		if i < len(s.lastRows) {
+			own = s.lastRows[i].cells[:0]
+		}
+		rows[i] = recordedRow{cells: append(own, cells...), hash: hashes[i], id: ids[i]}
+	}
+	s.lastRows = rows
 	s.pendingViews = append(s.pendingViews, viewblock.View{
 		Seq: s.nextViewSeq, Segment: v.Segment, Line: v.Point.Line, AtNs: int64(v.Point.At),
 		ScreenID: screenID, CursorCol: v.Screen.Cursor.Col, CursorRow: v.Screen.Cursor.Row, CursorVisible: v.Screen.Cursor.Visible,
@@ -726,7 +778,11 @@ func (s *Store) resolveRow(hash, canonical []byte, cols int) (int64, error) {
 	var id, raw int64
 	var storedCols int
 	var payload []byte
-	err := s.tx.QueryRow(`SELECT id, cols, raw_bytes, payload FROM "rows" WHERE hash = ?`, hash).Scan(&id, &storedCols, &raw, &payload)
+	find, err := s.prepared(`SELECT id, cols, raw_bytes, payload FROM "rows" WHERE hash = ?`)
+	if err != nil {
+		return 0, err
+	}
+	err = find.QueryRow(hash).Scan(&id, &storedCols, &raw, &payload)
 	switch {
 	case errors.Is(err, sql.ErrNoRows):
 	case err != nil:
@@ -744,7 +800,11 @@ func (s *Store) resolveRow(hash, canonical []byte, cols int) (int64, error) {
 	}
 	id = s.nextRowID
 	payload = s.codec.compress(canonical)
-	if _, err := s.tx.Exec(`INSERT INTO "rows"(id, hash, cols, raw_bytes, payload) VALUES(?, ?, ?, ?, ?)`, id, hash, cols, int64(len(canonical)), payload); err != nil {
+	add, err := s.prepared(`INSERT INTO "rows"(id, hash, cols, raw_bytes, payload) VALUES(?, ?, ?, ?, ?)`)
+	if err != nil {
+		return 0, err
+	}
+	if _, err := add.Exec(id, hash, cols, int64(len(canonical)), payload); err != nil {
 		return 0, s.publishFail(err)
 	}
 	s.nextRowID++
@@ -762,7 +822,11 @@ func (s *Store) resolveScreen(hash []byte, cols, rows int, ids []int64) (int64, 
 	var id int64
 	var storedCols, storedRows int
 	var storedIDs []byte
-	err := s.tx.QueryRow(`SELECT id, cols, rows, row_ids FROM screens WHERE hash = ?`, hash).Scan(&id, &storedCols, &storedRows, &storedIDs)
+	find, err := s.prepared(`SELECT id, cols, rows, row_ids FROM screens WHERE hash = ?`)
+	if err != nil {
+		return 0, err
+	}
+	err = find.QueryRow(hash).Scan(&id, &storedCols, &storedRows, &storedIDs)
 	switch {
 	case errors.Is(err, sql.ErrNoRows):
 	case err != nil:
@@ -775,7 +839,11 @@ func (s *Store) resolveScreen(hash []byte, cols, rows int, ids []int64) (int64, 
 		return id, nil
 	}
 	id = s.nextScreenID
-	if _, err := s.tx.Exec(`INSERT INTO screens(id, hash, cols, rows, row_ids) VALUES(?, ?, ?, ?, ?)`, id, hash, cols, rows, packed); err != nil {
+	add, err := s.prepared(`INSERT INTO screens(id, hash, cols, rows, row_ids) VALUES(?, ?, ?, ?, ?)`)
+	if err != nil {
+		return 0, err
+	}
+	if _, err := add.Exec(id, hash, cols, rows, packed); err != nil {
 		return 0, s.publishFail(err)
 	}
 	s.nextScreenID++

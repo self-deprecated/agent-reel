@@ -135,12 +135,12 @@ func (c *codec) decompress(payload []byte, raw int64) ([]byte, error) {
 	return out, nil
 }
 
-// validateScreen enforces exactly the rules castexport applies to a readout
-// before it is trusted: bounded geometry, a grid that matches its own geometry,
-// a cursor inside it (the column may equal Cols, which is the pending-wrap
-// position), scalar codepoints, legal widths, wide head/tail pairing and no
-// attribute bits outside the seven defined ones.
-func validateScreen(s castexport.Screen) error {
+// validateShape and validateRow enforce exactly the rules castexport applies to
+// a readout before it is trusted: bounded geometry, a grid that matches its own
+// geometry, a cursor inside it (the column may equal Cols, which is the
+// pending-wrap position), and per row scalar codepoints, legal widths, wide
+// head/tail pairing and no attribute bits outside the seven defined ones.
+func validateShape(s castexport.Screen) error {
 	if !validGeometry(s.Cols, s.Rows) {
 		return fmt.Errorf("visual screen geometry %dx%d exceeds bound", s.Cols, s.Rows)
 	}
@@ -153,9 +153,6 @@ func validateScreen(s castexport.Screen) error {
 	for row, cells := range s.Cells {
 		if len(cells) != s.Cols {
 			return fmt.Errorf("visual screen row %d is %d cells, not %d", row, len(cells), s.Cols)
-		}
-		if err := validateRow(cells); err != nil {
-			return fmt.Errorf("visual screen row %d: %w", row, err)
 		}
 	}
 	return nil
