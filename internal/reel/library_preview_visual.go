@@ -1,7 +1,6 @@
 package reel
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -182,10 +181,9 @@ func libraryVisualSegmentPreview(ctx context.Context, root, id string, number in
 
 // visualDurableStill is one cached durable observation: the still of the
 // recording's newest committed view and the fact headers of the same read.
-// Cached values are immutable; Get copies the cast.
+// Every field is an immutable string; Get copies the cast.
 type visualDurableStill struct {
-	cast                                    []byte
-	lastChange, durable, fidelity, estimate string
+	cast, lastChange, durable, fidelity, estimate string
 }
 
 // libraryDurablePreview is what the preview-durable route serves.
@@ -203,7 +201,10 @@ type libraryDurablePreviewCache struct {
 	root     string
 	rootInfo os.FileInfo
 	cache    *overviewCache[string, visualDurableStill]
-	load     func(context.Context, string, string) (visualDurableStill, error)
+	// sealed outlives the freshness: a sealed recording's still cannot change
+	// while its file is the same one.
+	sealed *sealedCache[visualDurableStill]
+	load   func(context.Context, string, string) (visualDurableStill, error)
 }
 
 func newLibraryDurablePreviewCache(root string) (*libraryDurablePreviewCache, error) {
@@ -215,7 +216,7 @@ func newLibraryDurablePreviewCache(root string) (*libraryDurablePreviewCache, er
 	if err != nil {
 		return nil, err
 	}
-	return &libraryDurablePreviewCache{root: root, rootInfo: st, cache: newOverviewCache[string, visualDurableStill](32, 8<<20, 4), load: loadVisualDurableStill}, nil
+	return &libraryDurablePreviewCache{root: root, rootInfo: st, cache: newOverviewCache[string, visualDurableStill](32, 8<<20, 4), sealed: newSealedCache[visualDurableStill](512, 8<<20), load: loadVisualDurableStill}, nil
 }
 
 func visualFactsHeaders(f libraryVisualFacts) (lastChange, durable, fidelity, estimate string) {
@@ -247,7 +248,7 @@ func loadVisualDurableStill(ctx context.Context, root, id string) (visualDurable
 	if observation.newest == nil || cast == nil {
 		return visualDurableStill{}, errVisualNoView
 	}
-	still := visualDurableStill{cast: cast}
+	still := visualDurableStill{cast: string(cast)}
 	still.lastChange, still.durable, still.fidelity, still.estimate = visualFactsHeaders(observation.facts)
 	return still, nil
 }
@@ -275,7 +276,7 @@ func (c *libraryDurablePreviewCache) Get(ctx context.Context, id string) (librar
 		return zero, err
 	}
 	observed, err := c.cache.get(ctx, id, func(work context.Context) (visualDurableStill, int, error) {
-		still, err := c.load(work, c.root, id)
+		still, err := c.still(work, id)
 		if err != nil {
 			return visualDurableStill{}, 0, err
 		}
@@ -291,7 +292,23 @@ func (c *libraryDurablePreviewCache) Get(ctx context.Context, id string) (librar
 		return zero, err
 	}
 	v := observed.Value
-	return libraryDurablePreview{Cast: bytes.Clone(v.cast), ObservedAt: observed.ObservedAt, LastChange: v.lastChange, Durable: v.durable, Fidelity: v.fidelity, Estimated: v.estimate}, nil
+	return libraryDurablePreview{Cast: []byte(v.cast), ObservedAt: observed.ObservedAt, LastChange: v.lastChange, Durable: v.durable, Fidelity: v.fidelity, Estimated: v.estimate}, nil
+}
+
+// still loads id's still, or returns the one retained for its unchanged sealed
+// file. The recording is located again on every call.
+func (c *libraryDurablePreviewCache) still(ctx context.Context, id string) (visualDurableStill, error) {
+	loc, err := libraryLocate(c.root, id, newLibraryGuard(ctx))
+	if err != nil {
+		return visualDurableStill{}, err
+	}
+	if loc.Kind != "sealed" {
+		return c.load(ctx, c.root, id)
+	}
+	return c.sealed.load(id, loc.Path, func() (visualDurableStill, int, error) {
+		still, err := c.load(ctx, c.root, id)
+		return still, len(still.cast), err
+	})
 }
 
 func (c *libraryDurablePreviewCache) Invalidate(id string) {

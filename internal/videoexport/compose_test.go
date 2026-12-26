@@ -72,3 +72,39 @@ func TestPNGSize(t *testing.T) {
 		t.Fatal("short PNG accepted")
 	}
 }
+
+// Every input of a composed picture other than its terminals marks its frames,
+// and a layer not known to rest marks them all.
+func TestComposeMarkLayers(t *testing.T) {
+	terminal := ComposeSlot{Cast: strings.NewReader("x")}
+	fade := func(k int) ComposeFade {
+		return ComposeFade{"#000000", []string{"0.5", "0.5", "0.2", "0.2", "", ""}[k]}
+	}
+	overlay := func(kind string) []ComposeOverlay { return []ComposeOverlay{{Type: kind, StartFrame: 1, EndFrame: 4}} }
+	for name, c := range map[string]struct {
+		chunk ComposeChunk
+		want  string
+	}{
+		"card":             {ComposeChunk{}, "100000"},
+		"terminals":        {ComposeChunk{Slots: []ComposeSlot{terminal, terminal}}, "100000"},
+		"title":            {ComposeChunk{Overlays: overlay("title")}, "110010"},
+		"chapter":          {ComposeChunk{Overlays: overlay("chapter")}, "110010"},
+		"fade":             {ComposeChunk{Fade: fade}, "101010"},
+		"dissolve":         {ComposeChunk{Dissolve: 2}, "111000"},
+		"callout":          {ComposeChunk{Overlays: overlay("callout")}, "111111"},
+		"key chips":        {ComposeChunk{Overlays: overlay("keys")}, "111111"},
+		"an unknown layer": {ComposeChunk{Overlays: overlay("new")}, "111111"},
+		"screenshot":       {ComposeChunk{Slots: []ComposeSlot{terminal, {Images: []string{"/a.png"}}}}, "111111"},
+		"video":            {ComposeChunk{Slots: []ComposeSlot{{Images: make([]string, 6)}}}, "111111"},
+	} {
+		changed := make([]bool, 6)
+		c.chunk.markLayers(changed)
+		got := ""
+		for _, b := range changed {
+			got += map[bool]string{false: "0", true: "1"}[b]
+		}
+		if got != c.want {
+			t.Errorf("%s: marks %s, want %s", name, got, c.want)
+		}
+	}
+}

@@ -15,6 +15,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -380,7 +381,10 @@ type composeJob struct {
 	page   *rendererPage
 	casts  [][]string // private copies per chunk and slot; "" for image slots
 	geoms  [][][]Geometry
-	sink   func(frame int, png []byte) error
+	// changed marks each chunk's local frames that may differ from the one
+	// before.
+	changed [][]bool
+	sink    func(frame int, png []byte) error
 	// last is the most recently painted output frame (the outgoing side of
 	// a dissolve).
 	last []byte
@@ -538,6 +542,21 @@ func pngSize(b []byte) (int, int, bool) {
 	return int(binary.BigEndian.Uint32(b[16:20])), int(binary.BigEndian.Uint32(b[20:24])), true
 }
 
+// markLayers marks in changed the local frames whose picture may differ from the
+// one before for another reason than a terminal event. Only terminals, titles,
+// chapters and fades are known to rest between marks: with an image, a video, a
+// callout or key chips every frame counts, as do dissolve frames.
+func (c ComposeChunk) markLayers(changed []bool) {
+	every := slices.ContainsFunc(c.Slots, func(s ComposeSlot) bool { return s.Cast == nil }) ||
+		slices.ContainsFunc(c.Overlays, func(o ComposeOverlay) bool { return o.Type != "title" && o.Type != "chapter" })
+	for k := range changed {
+		if every || k <= c.Dissolve || c.Fade != nil && c.Fade(k) != c.Fade(k-1) ||
+			slices.ContainsFunc(c.Overlays, func(o ComposeOverlay) bool { return k == o.StartFrame || k == o.EndFrame }) {
+			changed[k] = true
+		}
+	}
+}
+
 // paint draws local frame k of chunk i and returns the captured PNG.
 func (j *composeJob) paint(i, k int, clip ClipRect) ([]byte, error) {
 	c := j.req.Chunks[i]
@@ -586,6 +605,9 @@ func (j *composeJob) paint(i, k int, clip ClipRect) ([]byte, error) {
 	if w, h, ok := pngSize(png); !ok || w != j.req.Width || h != j.req.Height {
 		return nil, fmt.Errorf("video chunk %d frame %d captured %dx%d, want %dx%d", i+1, k, w, h, j.req.Width, j.req.Height)
 	}
+	if paintHook != nil {
+		paintHook(k)
+	}
 	return png, nil
 }
 
@@ -594,6 +616,7 @@ func (j *composeJob) paint(i, k int, clip ClipRect) ([]byte, error) {
 func (j *composeJob) open(ctx context.Context, cancel context.CancelFunc, dir string, need map[int]bool) error {
 	j.casts = make([][]string, len(j.req.Chunks))
 	j.geoms = make([][][]Geometry, len(j.req.Chunks))
+	j.changed = make([][]bool, len(j.req.Chunks))
 	j.result.Chunks = make([]ComposeChunkResult, len(j.req.Chunks))
 	var total int64
 	for i, c := range j.req.Chunks {
@@ -603,6 +626,8 @@ func (j *composeJob) open(ctx context.Context, cancel context.CancelFunc, dir st
 		if need != nil && !need[i] {
 			continue
 		}
+		j.changed[i] = make([]bool, c.Frames)
+		c.markLayers(j.changed[i])
 		for s, slot := range c.Slots {
 			res := &j.result.Chunks[i].Slots[s]
 			if slot.Cast == nil {
@@ -624,7 +649,7 @@ func (j *composeJob) open(ctx context.Context, cancel context.CancelFunc, dir st
 			if n == 0 || n > MaxCastBytes || total > MaxJobBytes/2 {
 				return errors.New("video chunk render input exceeds policy or is empty")
 			}
-			if j.geoms[i][s], err = castGeometries(ctx, path); err != nil {
+			if j.geoms[i][s], err = castGeometries(ctx, path, markEvents(j.changed[i], j.result.Rate)); err != nil {
 				return fmt.Errorf("chunk %d: %w", i+1, err)
 			}
 			j.casts[i][s] = path
@@ -666,9 +691,10 @@ func (j *composeJob) open(ctx context.Context, cancel context.CancelFunc, dir st
 // framePick is one (chunk, local frame) to paint.
 type framePick struct{ chunk, frame int }
 
-// render prepares every chunk and paints all its frames (picks nil), or
-// paints only picks in order (a still, preceded by the previous chunk's last
-// frame when the still's frame dissolves), handing each PNG to sink.
+// render prepares every chunk and paints all its frames (picks nil), repeating
+// a picture that has not changed (nextFrame), or paints only picks in order (a
+// still, preceded by the previous chunk's last frame when the still's frame
+// dissolves), handing each PNG to sink.
 func (j *composeJob) render(ctx context.Context, picks []framePick) error {
 	hash := sha256.New()
 	capture := map[int]bool{}
@@ -680,7 +706,8 @@ func (j *composeJob) render(ctx context.Context, picks []framePick) error {
 		firsts[i] = total
 		total += j.req.Chunks[i].Frames
 	}
-	if picks == nil {
+	still := picks != nil
+	if !still {
 		for i, c := range j.req.Chunks {
 			for k := 0; k < c.Frames; k++ {
 				picks = append(picks, framePick{i, k})
@@ -710,7 +737,15 @@ func (j *composeJob) render(ctx context.Context, picks []framePick) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		png, err := j.paint(i, k, clip)
+		paint := func(k int) ([]byte, error) { return j.paint(i, k, clip) }
+		var png []byte
+		var err error
+		if still {
+			png, err = paint(k)
+		} else {
+			// Past a dissolve j.last is the captured picture, not a blend.
+			png, err = nextFrame(j.page.browser, j.changed[i], k, j.result.Rate, j.last, paint)
+		}
 		if err != nil {
 			return err
 		}
@@ -879,8 +914,8 @@ func (r *Renderer) Compose(parent context.Context, req ComposeRequest) (result C
 	}
 	done := 0
 	j.sink = func(frame int, png []byte) error {
-		if _, err := input.Write(png); err != nil {
-			return fmt.Errorf("video encoder pipe: %w", err)
+		if err := writeFrame(ctx, input, png); err != nil {
+			return err
 		}
 		if afterFrameHook != nil {
 			afterFrameHook(frame)

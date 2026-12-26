@@ -2,6 +2,7 @@ package reel
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -186,6 +187,11 @@ func libraryStateAny(root, id string, g *libraryGuard) (State, string, error) {
 	if e != nil {
 		return State{}, "", e
 	}
+	return libraryStateAt(root, id, loc, g)
+}
+
+// libraryStateAt is libraryStateAny for a recording already located.
+func libraryStateAt(root, id string, loc recordingLocation, g *libraryGuard) (State, string, error) {
 	dir := loc.Path
 	if loc.Kind == "dir" {
 		for _, p := range []string{root, filepath.Join(root, "recordings"), dir} {
@@ -195,6 +201,7 @@ func libraryStateAny(root, id string, g *libraryGuard) (State, string, error) {
 		}
 	}
 	var stateRaw, launchRaw []byte
+	var e error
 	if loc.Kind == "sealed" {
 		f, se := seal.Open(loc.Path)
 		if se != nil {
@@ -475,7 +482,66 @@ type libraryPage struct {
 	Items             []libraryRecording `json:"items"`
 }
 
-func libraryList(ctx context.Context, root, after string, limit int) (page libraryPage, err error) {
+// Bounds of the sealed recordings' summaries one library server retains.
+const (
+	librarySealedRowsMax     = libraryEntriesMax
+	librarySealedRowsMaxSize = 8 << 20
+)
+
+// libraryListRow reads one listed recording; on an error the row is the
+// unavailable one. sealed, when set, retains the summaries of sealed
+// recordings, encoded so that no two rows share memory. A sealed state is
+// always stopped or interrupted (seal.Open refuses any other), so its summary
+// never depends on the time it was made.
+func libraryListRow(root, id string, g *libraryGuard, sealed *sealedCache[string]) (libraryRecording, error) {
+	unavailable := libraryRecording{ID: id, Metadata: "unavailable", PersistedStatus: "unknown", LiveHealth: "not-checked", DateSource: "unknown", DurationSource: "unknown"}
+	loc, e := libraryLocate(root, id, g)
+	if e != nil {
+		return unavailable, e
+	}
+	read := func() (libraryRecording, error) {
+		s, _, e := libraryStateAt(root, id, loc, g)
+		if e != nil {
+			return unavailable, e
+		}
+		if fe := requireVisualFormat(s.Format); fe != nil {
+			// Listed, never read further: no preview, link or format.
+			row := unavailable
+			row.Metadata, row.Reason = "unsupported", fe.Error()
+			return row, nil
+		}
+		return librarySummary(s), nil
+	}
+	var row libraryRecording
+	if loc.Kind == "sealed" && sealed != nil {
+		var raw string
+		raw, e = sealed.load(id, loc.Path, func() (string, int, error) {
+			row, e := read()
+			if e != nil {
+				return "", 0, e
+			}
+			raw, e := json.Marshal(row)
+			return string(raw), len(raw), e
+		})
+		if e == nil {
+			e = json.Unmarshal([]byte(raw), &row)
+		}
+	} else {
+		row, e = read()
+	}
+	if e != nil {
+		return unavailable, e
+	}
+	if row.Metadata == "observed" {
+		row = row.withSize(loc.Path)
+	}
+	return row, nil
+}
+
+func libraryList(ctx context.Context, root, after string, limit int) (libraryPage, error) {
+	return libraryListCached(ctx, root, after, limit, nil)
+}
+func libraryListCached(ctx context.Context, root, after string, limit int, sealed *sealedCache[string]) (page libraryPage, err error) {
 	defer func() {
 		if err != nil {
 			page = libraryPage{}
@@ -492,7 +558,7 @@ func libraryList(ctx context.Context, root, after string, limit int) (page libra
 		}
 	}
 	page = libraryPage{Coverage: "observed-page-only", After: after, NextAfter: after, Items: []libraryRecording{}}
-	names, unexpected, observed, e := libraryNames(root, g)
+	names, unexpected, observed, e := libraryNames(root, g, libraryEntriesMax)
 	if e != nil {
 		return page, e
 	}
@@ -506,18 +572,9 @@ func libraryList(ctx context.Context, root, after string, limit int) (page libra
 	sort.Strings(ordered)
 	page.MoreObserved = len(ordered) > limit
 	for _, id := range ordered[:min(limit, len(ordered))] {
-		s, path, re := libraryStateAny(root, id, g)
+		row, re := libraryListRow(root, id, g, sealed)
 		if errors.Is(re, errActivityListBudget) || errors.Is(re, errActivityListWork) || ctx.Err() != nil {
 			return page, ctxOrError(ctx, re)
-		}
-		row := libraryRecording{ID: id, Metadata: "unavailable", PersistedStatus: "unknown", LiveHealth: "not-checked", DateSource: "unknown", DurationSource: "unknown"}
-		if re == nil {
-			if fe := requireVisualFormat(s.Format); fe != nil {
-				// Listed, never read further: no preview, link or format.
-				row.Metadata, row.Reason = "unsupported", fe.Error()
-			} else {
-				row = librarySummary(s).withSize(path)
-			}
 		}
 		page.Items = append(page.Items, row)
 		page.NextAfter = id

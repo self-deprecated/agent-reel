@@ -11,9 +11,12 @@
 // permission verdict are read. Message text, tool input/output, titles,
 // directories, paths, patterns and model names never reach a payload.
 //
-// Cost: nothing is ever awaited or thrown into OpenCode. At most 4 children are
-// in flight and a token bucket admits 8 events/s (burst 32); anything over is
-// dropped and only counted. Every payload is under 2 KiB by construction.
+// Cost: nothing is ever awaited or thrown into OpenCode. A token bucket admits
+// 8 events/s (burst 32) and at most 4 children are in flight; up to 32 admitted
+// events wait, in order, for a child to exit. The recording places an event when
+// it arrives, so one that waited over 1 s is dropped rather than misplaced.
+// Anything over these bounds is dropped and only counted. No timer or waiting
+// event keeps OpenCode open. Every payload is under 2 KiB by construction.
 //
 // Environment: plugins run in the TUI's server worker with the terminal's
 // environment, so areel sees ZELLIJ_SESSION_NAME and finds the recording.
@@ -26,7 +29,7 @@
 import { spawn } from "node:child_process";
 
 const ARGV = ["areel", "hook", "generic"];
-const LIMITS = { inFlight: 4, rate: 8, burst: 32, calls: 512, sessions: 512, bytes: 2048, tool: 64 };
+const LIMITS = { inFlight: 4, ending: 8, queue: 32, waitMs: 1000, rate: 8, burst: 32, calls: 512, sessions: 512, bytes: 2048, tool: 64 };
 // Identifiers sent in a payload (OpenCode's are ASCII like ses_...): bounded
 // so that a payload cannot grow past LIMITS.bytes.
 const ID = /^[A-Za-z0-9._:-]{1,128}$/;
@@ -56,22 +59,45 @@ export default async function agentReel(_input, options) {
   // is a subagent. Unknown ids are roots.
   const sessions = new Map();
   const calls = new Map(); // "callID status" already sent
+  let queue = []; // admitted events waiting for a child: {json, at, last}
   let inFlight = 0, tokens = LIMITS.burst, refilled = now(), dropped = 0;
 
-  function send(event, session, extra) {
+  // last marks a session end: OpenCode may exit right after it, so it needs no
+  // token and may use the children reserved for it (LIMITS.ending in all).
+  function send(event, session, extra, last = false) {
     try {
-      if (inFlight >= LIMITS.inFlight) return void dropped++;
       const t = now();
       if (t > refilled) tokens = Math.min(LIMITS.burst, tokens + (t - refilled) * LIMITS.rate / 1000);
       refilled = Math.max(refilled, t);
-      if (tokens < 1) return void dropped++;
+      drain(); // forget late events before judging the queue full
+      if ((tokens < 1 && !last) || queue.length >= LIMITS.queue) return void dropped++;
       const json = JSON.stringify({ v: 1, agent: "opencode", event, session, ...extra });
       if (byteLength(json) >= LIMITS.bytes) return void dropped++;
-      tokens -= 1;
+      if (!last) tokens -= 1;
+      queue.push({ json, at: t, last });
+      drain();
+    } catch {
+      dropped++;
+    }
+  }
+
+  // Starts waiting events, oldest first, while the oldest may have a child.
+  function drain() {
+    while (queue.length > 0) {
+      const late = now() - queue[0].at > LIMITS.waitMs;
+      if (!late && inFlight >= (queue[0].last ? LIMITS.ending : LIMITS.inFlight)) return;
+      const { json } = queue.shift();
+      if (late) dropped++;
+      else start(json);
+    }
+  }
+
+  function start(json) {
+    try {
       const child = spawner(ARGV.slice());
       inFlight++;
       let open = true;
-      const settle = () => { if (open) { open = false; inFlight--; } };
+      const settle = () => { if (open) { open = false; inFlight--; drain(); } };
       try {
         child.on("error", settle);
         child.on("exit", settle);
@@ -184,7 +210,11 @@ export default async function agentReel(_input, options) {
     },
     dispose: async () => {
       try {
-        for (const [sid, s] of sessions) if (s.parent === null) send("session.end", sid);
+        // Other waiting events would delay the session ends, or follow them.
+        const ends = queue.filter(e => e.last);
+        dropped += queue.length - ends.length;
+        queue = ends;
+        for (const [sid, s] of sessions) if (s.parent === null) send("session.end", sid, {}, true);
         sessions.clear();
       } catch { dropped++; }
     },

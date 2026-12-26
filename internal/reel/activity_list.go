@@ -156,6 +156,9 @@ func activityListRead(path string, max int, b *activityListBudget) (data []byte,
 	return data, nil
 }
 
+// activityListTokensMax bounds the values and delimiters activityListJSON reads.
+const activityListTokensMax = 131072
+
 // Depth and bytes alone permit very wide arrays to expand during typed decode.
 // Bound token work before decoding State slices or exposing stored records.
 func activityListJSON(data []byte, target any) error {
@@ -176,7 +179,7 @@ func activityListJSON(data []byte, target any) error {
 		if e != nil {
 			return e
 		}
-		if count >= 131072 {
+		if count >= activityListTokensMax {
 			return fmt.Errorf("activity JSON token limit exceeded")
 		}
 		if d, ok := token.(json.Delim); ok {
