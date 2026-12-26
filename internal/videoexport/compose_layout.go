@@ -274,14 +274,15 @@ func (j *composeJob) prepareLayout(i int) (ComposeChunkResult, error) {
 	return res, j.setOverlays(i, res.Clip, ZoomMetrics{})
 }
 
-// layoutPaint is the page call that paints local frame k of layout chunk i.
-func (j *composeJob) layoutPaint(i, k int, active, fade string) string {
+// layoutPaint is the page call that paints local frame k of layout chunk i with
+// its terminals at the instant of local frame at.
+func (j *composeJob) layoutPaint(i, k, at int, active, fade string) string {
 	c := j.req.Chunks[i]
 	var seeks, imgs []string
 	for s, slot := range c.Slots {
 		switch {
 		case slot.Cast != nil:
-			seeks, imgs = append(seeks, j.result.Rate.seekSeconds(k)), append(imgs, "null")
+			seeks, imgs = append(seeks, j.result.Rate.seekSeconds(at)), append(imgs, "null")
 		case len(slot.Images) == 1:
 			seeks, imgs = append(seeks, "null"), append(imgs, strconv.Quote(j.imageURL(i, s, 0)))
 		default:

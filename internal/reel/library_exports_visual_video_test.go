@@ -259,6 +259,18 @@ func TestExportsVideoVisualCaptureContinuesDuringExport(t *testing.T) {
 	var appendedBeforeReturn atomic.Int64
 	var wg sync.WaitGroup
 	errs := make(chan error, 1)
+	// The render repeats unchanged frames, so it can end before the capture has
+	// done anything. Its encoder starts reading only once the capture has
+	// committed plenty during the render; if the export stalled the capture, the
+	// encoder gives up waiting and the checks below fail.
+	work := t.TempDir()
+	release := filepath.Join(work, "release")
+	fake := filepath.Join(work, "ffmpeg")
+	script := "#!/bin/sh\nn=0\nwhile [ ! -e '" + release + "' ] && [ $n -lt 600 ]; do sleep 0.1; n=$((n+1)); done\nexec '" + os.Getenv("AREEL_TEST_FFMPEG") + "' \"$@\"\n"
+	if e := os.WriteFile(fake, []byte(script), 0700); e != nil {
+		t.Fatal(e)
+	}
+	t.Setenv("AREEL_EXPORT_FFMPEG", fake)
 	appender := func() {
 		defer wg.Done()
 		rng := rand.New(rand.NewSource(7))
@@ -289,7 +301,12 @@ func TestExportsVideoVisualCaptureContinuesDuringExport(t *testing.T) {
 				}
 				appendedBeforeReturn.Store(g.store.Stats().LogicalBytes - startBytes)
 				if rendering.Load() {
-					commitsWhileRendering.Add(1)
+					if commitsWhileRendering.Add(1) >= 5 && appendedBeforeReturn.Load() >= 6<<20 {
+						if e = os.WriteFile(release, nil, 0600); e != nil {
+							errs <- e
+							return
+						}
+					}
 				}
 				if appendedBeforeReturn.Load() > 8<<20 {
 					time.Sleep(20 * time.Millisecond) // enough bytes; keep committing slowly

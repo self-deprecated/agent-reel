@@ -221,15 +221,18 @@ func outputAllowed(width, height int) bool {
 	return width >= 160 && width <= 1920 && height >= 120 && height <= 1080 && width%2 == 0 && height%2 == 0
 }
 
-// Test hooks; nil in production.
+// Test hooks; unset in production.
 var (
 	afterFrameHook func(frame int)
+	paintHook      func(frame int) // a frame was painted and captured, not repeated
+	paintEvery     bool            // paint every frame, repeat none
 	processHook    func(pid int)
 )
 
 // RenderFrames copies the cast privately, preflights every distinct geometry
 // in the real renderer page, then paints frame k at exactly k·Den/Num through
-// the seek/paint barrier, encodes at -framerate Num/Den with chapters muxed in
+// the seek/paint barrier (or repeats frame k-1 when no cast event lies between
+// them), encodes at -framerate Num/Den with chapters muxed in
 // the same encode, verifies rate/frames/duration/codec/geometry/chapters with
 // ffprobe and links the artifact into Output. Failures leave no output/staging.
 func (r *Renderer) RenderFrames(parent context.Context, req FrameRequest) (result FrameResult, err error) {
@@ -275,7 +278,7 @@ func (r *Renderer) RenderFrames(parent context.Context, req FrameRequest) (resul
 	if n == 0 || n > MaxCastBytes {
 		return FrameResult{}, errors.New("video cast input exceeds policy or is empty")
 	}
-	geometries, err := castGeometries(ctx, castPath)
+	geometries, changed, err := castChanges(ctx, castPath, result.Rate, req.Frames)
 	if err != nil {
 		return FrameResult{}, err
 	}
@@ -339,21 +342,30 @@ func (r *Renderer) RenderFrames(parent context.Context, req FrameRequest) (resul
 	if processHook != nil {
 		processHook(encoder.Process.Pid)
 	}
+	// png is the last painted frame. A frame that shows the same terminal state
+	// hands it to the encoder again instead of painting and capturing it anew.
+	var png []byte
 	for k := 0; k < result.Frames; k++ {
-		var png []byte
-		err = chromedp.Run(p.browser, chromedp.Evaluate(`paintAt(`+result.Rate.seekSeconds(k)+`)`, nil, func(q *runtime.EvaluateParams) *runtime.EvaluateParams { return q.WithAwaitPromise(true) }), chromedp.ActionFunc(func(ctx context.Context) error {
-			var e error
-			png, e = page.CaptureScreenshot().WithFormat(page.CaptureScreenshotFormatPng).WithClip(&page.Viewport{X: 0, Y: 0, Width: float64(req.Width), Height: float64(req.Height), Scale: 1}).Do(ctx)
-			return e
-		}))
+		if changed[k] || paintEvery {
+			err = chromedp.Run(p.browser, chromedp.Evaluate(`paintAt(`+result.Rate.seekSeconds(k)+`)`, nil, func(q *runtime.EvaluateParams) *runtime.EvaluateParams { return q.WithAwaitPromise(true) }), chromedp.ActionFunc(func(ctx context.Context) error {
+				var e error
+				png, e = page.CaptureScreenshot().WithFormat(page.CaptureScreenshotFormatPng).WithClip(&page.Viewport{X: 0, Y: 0, Width: float64(req.Width), Height: float64(req.Height), Scale: 1}).Do(ctx)
+				return e
+			}))
+			if err == nil && paintHook != nil {
+				paintHook(k)
+			}
+		} else {
+			err = p.browser.Err() // canceled, or the browser is gone
+		}
 		if err != nil {
 			return FrameResult{}, fmt.Errorf("video painted frame %d: %w", k, err)
 		}
 		if len(png) > 16<<20 {
 			return FrameResult{}, errors.New("video screenshot exceeds frame bound")
 		}
-		if _, err = input.Write(png); err != nil {
-			return FrameResult{}, fmt.Errorf("video encoder pipe: %w", err)
+		if err = writeFrame(ctx, input, png); err != nil {
+			return FrameResult{}, err
 		}
 		if afterFrameHook != nil {
 			afterFrameHook(k)
@@ -406,6 +418,19 @@ func (r *Renderer) RenderFrames(parent context.Context, req FrameRequest) (resul
 		return FrameResult{}, fmt.Errorf("publish video: %w", err)
 	}
 	return result, nil
+}
+
+// writeFrame hands one PNG to the encoder. A cancellation kills the encoder, so
+// a write it interrupts reports the cancellation, not the broken pipe.
+func writeFrame(ctx context.Context, encoder io.Writer, png []byte) error {
+	_, err := encoder.Write(png)
+	if err != nil && ctx.Err() != nil {
+		err = ctx.Err()
+	}
+	if err != nil {
+		return fmt.Errorf("video encoder pipe: %w", err)
+	}
+	return nil
 }
 
 type probeStreams struct {

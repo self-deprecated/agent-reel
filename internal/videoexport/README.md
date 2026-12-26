@@ -58,6 +58,13 @@ unchanged; both share one FFmpeg argv builder, pinned by an untagged test.
   seeks exactly `k·Den/Num` seconds: the instant is an integer rational and
   only its final decimal rendering for the player uses float64. FFmpeg receives
   `-framerate Num/Den`.
+- **Repeated frames.** A frame with no cast event since the frame before it
+  shows the same terminal, so its PNG goes to the encoder again without a seek
+  or a capture. An event counts on every frame it may first show on (1 ms either
+  side, any event kind), a resize also on the next one, and a v2 cast on every
+  frame. `Compose` also needs the same overlays, fade, key chips and image files,
+  no image that may be animated, and callouts that have come to rest. The
+  encoder still receives every frame: the encoded file is the same.
 - **Input clock.** Callers place screen changes half a frame away from every
   seek (`(k-½)·Den/Num`), so player boundary inclusivity and float rounding
   cannot change which screen a frame shows. asciicast v3 event times are

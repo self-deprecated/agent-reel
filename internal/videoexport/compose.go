@@ -15,6 +15,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -380,7 +381,12 @@ type composeJob struct {
 	page   *rendererPage
 	casts  [][]string // private copies per chunk and slot; "" for image slots
 	geoms  [][][]Geometry
-	sink   func(frame int, png []byte) error
+	// changed marks, per chunk and terminal slot, the local frames whose
+	// terminal may differ from the frame before (castChanges); still marks the
+	// image slots whose picture cannot change by itself.
+	changed [][][]bool
+	still   [][]bool
+	sink    func(frame int, png []byte) error
 	// last is the most recently painted output frame (the outgoing side of
 	// a dissolve).
 	last []byte
@@ -538,8 +544,9 @@ func pngSize(b []byte) (int, int, bool) {
 	return int(binary.BigEndian.Uint32(b[16:20])), int(binary.BigEndian.Uint32(b[20:24])), true
 }
 
-// paint draws local frame k of chunk i and returns the captured PNG.
-func (j *composeJob) paint(i, k int, clip ClipRect) ([]byte, error) {
+// frameScript is the page call that paints local frame k of chunk i with its
+// terminals at the instant of local frame at.
+func (j *composeJob) frameScript(i, k, at int) (string, error) {
 	c := j.req.Chunks[i]
 	var f ComposeFade
 	if c.Fade != nil {
@@ -555,7 +562,7 @@ func (j *composeJob) paint(i, k int, clip ClipRect) ([]byte, error) {
 	if f.FadeAlpha != "" {
 		alpha, err := strconv.ParseFloat(f.FadeAlpha, 64)
 		if err != nil || alpha < 0 || alpha > 1 || !composeHex.MatchString(f.FadeColor) {
-			return nil, fmt.Errorf("chunk %d frame %d: invalid fade", i+1, k)
+			return "", fmt.Errorf("chunk %d frame %d: invalid fade", i+1, k)
 		}
 		fade = `{"color":"` + f.FadeColor + `","alpha":` + strconv.FormatFloat(alpha, 'f', -1, 64) + `}`
 	}
@@ -563,16 +570,57 @@ func (j *composeJob) paint(i, k int, clip ClipRect) ([]byte, error) {
 	paint := "paintFrame(null," + active + "," + fade + ")"
 	switch {
 	case c.single():
-		paint = "paintFrame(" + j.result.Rate.seekSeconds(k) + "," + active + "," + fade + ")"
+		paint = "paintFrame(" + j.result.Rate.seekSeconds(at) + "," + active + "," + fade + ")"
 	case !c.card():
-		paint = j.layoutPaint(i, k, active, fade)
+		paint = j.layoutPaint(i, k, at, active, fade)
 	}
-	var png []byte
 	keys, err := j.keysScript(i, k)
+	return keys + paint, err
+}
+
+// unchanged reports whether local frame k > 0 of chunk i asks the page for
+// exactly what frame k-1 asked for: the same script (overlays, fade, key chips
+// and image files) while no terminal slot has an event in between and no image
+// slot may animate.
+func (j *composeJob) unchanged(i, k int) (bool, error) {
+	for s, slot := range j.req.Chunks[i].Slots {
+		if slot.Cast != nil && j.changed[i][s][k] || slot.Cast == nil && !j.still[i][s] {
+			return false, nil
+		}
+	}
+	before, err := j.frameScript(i, k-1, k-1)
+	if err != nil {
+		return false, err
+	}
+	now, err := j.frameScript(i, k, k-1)
+	return now == before, err
+}
+
+// callout reports whether local frame k of chunk i shows a callout. The page
+// places one from its own size, which depends on where it was, so near the
+// right edge it takes several paints to come to rest.
+func (j *composeJob) callout(i, k int) bool {
+	return slices.ContainsFunc(j.req.Chunks[i].Overlays, func(o ComposeOverlay) bool {
+		return o.Type == "callout" && k >= o.StartFrame && k < o.EndFrame
+	})
+}
+
+// stillImage reports whether an image file is certain to hold one picture: a
+// JPEG, or a PNG without an animation chunk. The page detects formats by
+// content, so the extension proves nothing.
+func stillImage(path string) bool {
+	b, err := os.ReadFile(path)
+	return err == nil && (bytes.HasPrefix(b, []byte("\xff\xd8\xff")) || bytes.HasPrefix(b, []byte("\x89PNG\r\n\x1a\n")) && !bytes.Contains(b, []byte("acTL")))
+}
+
+// paint draws local frame k of chunk i and returns the captured PNG.
+func (j *composeJob) paint(i, k int, clip ClipRect) ([]byte, error) {
+	script, err := j.frameScript(i, k, k)
 	if err != nil {
 		return nil, err
 	}
-	err = chromedp.Run(j.page.browser, chromedp.Evaluate(keys+paint, nil, awaitPromise), chromedp.ActionFunc(func(ctx context.Context) error {
+	var png []byte
+	err = chromedp.Run(j.page.browser, chromedp.Evaluate(script, nil, awaitPromise), chromedp.ActionFunc(func(ctx context.Context) error {
 		var e error
 		png, e = page.CaptureScreenshot().WithFormat(page.CaptureScreenshotFormatPng).WithClip(&page.Viewport{X: float64(clip.X), Y: float64(clip.Y), Width: float64(clip.Width), Height: float64(clip.Height), Scale: clip.Scale}).Do(ctx)
 		return e
@@ -586,6 +634,9 @@ func (j *composeJob) paint(i, k int, clip ClipRect) ([]byte, error) {
 	if w, h, ok := pngSize(png); !ok || w != j.req.Width || h != j.req.Height {
 		return nil, fmt.Errorf("video chunk %d frame %d captured %dx%d, want %dx%d", i+1, k, w, h, j.req.Width, j.req.Height)
 	}
+	if paintHook != nil {
+		paintHook(k)
+	}
 	return png, nil
 }
 
@@ -594,11 +645,15 @@ func (j *composeJob) paint(i, k int, clip ClipRect) ([]byte, error) {
 func (j *composeJob) open(ctx context.Context, cancel context.CancelFunc, dir string, need map[int]bool) error {
 	j.casts = make([][]string, len(j.req.Chunks))
 	j.geoms = make([][][]Geometry, len(j.req.Chunks))
+	j.changed = make([][][]bool, len(j.req.Chunks))
+	j.still = make([][]bool, len(j.req.Chunks))
 	j.result.Chunks = make([]ComposeChunkResult, len(j.req.Chunks))
 	var total int64
 	for i, c := range j.req.Chunks {
 		j.casts[i] = make([]string, len(c.Slots))
 		j.geoms[i] = make([][]Geometry, len(c.Slots))
+		j.changed[i] = make([][]bool, len(c.Slots))
+		j.still[i] = make([]bool, len(c.Slots))
 		j.result.Chunks[i].Slots = make([]ComposeSlotResult, len(c.Slots))
 		if need != nil && !need[i] {
 			continue
@@ -607,6 +662,8 @@ func (j *composeJob) open(ctx context.Context, cancel context.CancelFunc, dir st
 			res := &j.result.Chunks[i].Slots[s]
 			if slot.Cast == nil {
 				res.Kind, res.Images = "image", len(slot.Images)
+				// One image per frame is a new file, and script, every frame.
+				j.still[i][s] = len(slot.Images) > 1 || stillImage(slot.Images[0])
 				continue
 			}
 			res.Kind = "terminal"
@@ -624,7 +681,7 @@ func (j *composeJob) open(ctx context.Context, cancel context.CancelFunc, dir st
 			if n == 0 || n > MaxCastBytes || total > MaxJobBytes/2 {
 				return errors.New("video chunk render input exceeds policy or is empty")
 			}
-			if j.geoms[i][s], err = castGeometries(ctx, path); err != nil {
+			if j.geoms[i][s], j.changed[i][s], err = castChanges(ctx, path, j.result.Rate, c.Frames); err != nil {
 				return fmt.Errorf("chunk %d: %w", i+1, err)
 			}
 			j.casts[i][s] = path
@@ -666,7 +723,8 @@ func (j *composeJob) open(ctx context.Context, cancel context.CancelFunc, dir st
 // framePick is one (chunk, local frame) to paint.
 type framePick struct{ chunk, frame int }
 
-// render prepares every chunk and paints all its frames (picks nil), or
+// render prepares every chunk and paints all its frames (picks nil), repeating
+// the last capture for a frame that shows the same as the one before it, or
 // paints only picks in order (a still, preceded by the previous chunk's last
 // frame when the still's frame dissolves), handing each PNG to sink.
 func (j *composeJob) render(ctx context.Context, picks []framePick) error {
@@ -690,6 +748,10 @@ func (j *composeJob) render(ctx context.Context, picks []framePick) error {
 	prepared := -1
 	var clip ClipRect
 	var outgoing []byte
+	// shot is the page's last capture, before any dissolve, and shown the frame
+	// it stands for; settled means that painting it twice gave the same bytes.
+	var shot []byte
+	shown, settled := framePick{-1, -1}, false
 	for _, pick := range picks {
 		i, k := pick.chunk, pick.frame
 		c := j.req.Chunks[i]
@@ -707,17 +769,31 @@ func (j *composeJob) render(ctx context.Context, picks []framePick) error {
 			}
 			prepared, clip, outgoing = i, res.Clip, j.last
 		}
-		if err := ctx.Err(); err != nil {
-			return err
+		if err := j.page.browser.Err(); err != nil { // canceled, or the browser is gone
+			return fmt.Errorf("video chunk %d frame %d: %w", i+1, k, err)
 		}
-		png, err := j.paint(i, k, clip)
-		if err != nil {
-			return err
+		same := false
+		if shown == (framePick{i, k - 1}) {
+			var err error
+			if same, err = j.unchanged(i, k); err != nil {
+				return err
+			}
 		}
+		if !same || paintEvery || j.callout(i, k) && !settled {
+			painted, err := j.paint(i, k, clip)
+			if err != nil {
+				return err
+			}
+			settled = same && bytes.Equal(painted, shot)
+			shot = painted
+		}
+		shown = pick
+		png := shot
 		if k < c.Dissolve {
 			if outgoing == nil {
 				return fmt.Errorf("chunk %d: a dissolve needs the previous chunk's last frame", i+1)
 			}
+			var err error
 			if png, err = blendPNG(outgoing, png, k+1, c.Dissolve+1); err != nil {
 				return fmt.Errorf("chunk %d frame %d dissolve: %w", i+1, k, err)
 			}
@@ -879,8 +955,8 @@ func (r *Renderer) Compose(parent context.Context, req ComposeRequest) (result C
 	}
 	done := 0
 	j.sink = func(frame int, png []byte) error {
-		if _, err := input.Write(png); err != nil {
-			return fmt.Errorf("video encoder pipe: %w", err)
+		if err := writeFrame(ctx, input, png); err != nil {
+			return err
 		}
 		if afterFrameHook != nil {
 			afterFrameHook(frame)

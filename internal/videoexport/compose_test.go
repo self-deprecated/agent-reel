@@ -1,6 +1,8 @@
 package videoexport
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -70,5 +72,66 @@ func TestPNGSize(t *testing.T) {
 	}
 	if _, _, ok := pngSize(b[:20]); ok {
 		t.Fatal("short PNG accepted")
+	}
+}
+
+// Every input of a composed frame must count as a change, and only a file that
+// is certain to hold one picture is a still image.
+func TestComposeUnchangedFrames(t *testing.T) {
+	quiet, busy := []bool{true, false, false, false}, []bool{true, false, true, false}
+	terminal := ComposeSlot{Cast: strings.NewReader("x")}
+	image := ComposeSlot{Images: []string{"/a.png"}, Rect: &SlotRect{W: 16, H: 16}}
+	video := ComposeSlot{Images: []string{"/0.png", "/1.png", "/2.png", "/3.png"}, Rect: &SlotRect{W: 16, H: 16}}
+	placed := terminal
+	placed.Rect = &SlotRect{W: 16, H: 16}
+	fade := func(k int) ComposeFade { return ComposeFade{"#000000", []string{"0.5", "0.5", "0.2", "0.2"}[k]} }
+	for name, c := range map[string]struct {
+		chunk   ComposeChunk
+		changed [][]bool
+		still   []bool
+		want    [3]bool // frames 1, 2 and 3
+	}{
+		"card":           {ComposeChunk{}, nil, nil, [3]bool{true, true, true}},
+		"quiet clip":     {ComposeChunk{Slots: []ComposeSlot{terminal}}, [][]bool{quiet}, []bool{false}, [3]bool{true, true, true}},
+		"busy clip":      {ComposeChunk{Slots: []ComposeSlot{terminal}}, [][]bool{busy}, []bool{false}, [3]bool{true, false, true}},
+		"one busy slot":  {ComposeChunk{Slots: []ComposeSlot{placed, placed}}, [][]bool{quiet, busy}, []bool{false, false}, [3]bool{true, false, true}},
+		"screenshot":     {ComposeChunk{Slots: []ComposeSlot{image}}, [][]bool{nil}, []bool{true}, [3]bool{true, true, true}},
+		"maybe animated": {ComposeChunk{Slots: []ComposeSlot{image}}, [][]bool{nil}, []bool{false}, [3]bool{}},
+		"video":          {ComposeChunk{Slots: []ComposeSlot{video}}, [][]bool{nil}, []bool{true}, [3]bool{}},
+		"fade":           {ComposeChunk{Fade: fade}, nil, nil, [3]bool{true, false, true}},
+		"overlay":        {ComposeChunk{Overlays: []ComposeOverlay{{Type: "title", StartFrame: 1, EndFrame: 3}}}, nil, nil, [3]bool{false, true, false}},
+		"key chips": {ComposeChunk{Slots: []ComposeSlot{terminal}, Overlays: []ComposeOverlay{{Type: "keys", EndFrame: 4, Keys: []ComposeKey{{Frame: 2, Text: "a", Color: "#ffffff"}}}}},
+			[][]bool{quiet}, []bool{false}, [3]bool{true, false, true}},
+	} {
+		c.chunk.Frames = 4
+		j := &composeJob{req: ComposeRequest{Width: 640, Height: 360, Chunks: []ComposeChunk{c.chunk}}, result: ComposeResult{Rate: Rate{10, 1}}, changed: [][][]bool{c.changed}, still: [][]bool{c.still}}
+		for k := 1; k < 4; k++ {
+			if got, err := j.unchanged(0, k); err != nil || got != c.want[k-1] {
+				t.Errorf("%s: frame %d unchanged %v %v, want %v", name, k, got, err, c.want[k-1])
+			}
+		}
+	}
+
+	for name, c := range map[string]struct {
+		data string
+		want bool
+	}{
+		"jpeg":         {"\xff\xd8\xff\xe0", true},
+		"png":          {"\x89PNG\r\n\x1a\n....IHDR....IDAT", true},
+		"animated png": {"\x89PNG\r\n\x1a\n....IHDR....acTL....IDAT", false},
+		"gif":          {"GIF89a", false},
+		"webp":         {"RIFF....WEBP", false},
+		"empty":        {"", false},
+	} {
+		path := filepath.Join(t.TempDir(), "image.png")
+		if err := os.WriteFile(path, []byte(c.data), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if got := stillImage(path); got != c.want {
+			t.Errorf("%s: still %v, want %v", name, got, c.want)
+		}
+	}
+	if stillImage(filepath.Join(t.TempDir(), "missing.png")) {
+		t.Error("a missing file is a still image")
 	}
 }
