@@ -3,6 +3,7 @@
 package reel
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -10,6 +11,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -98,6 +100,113 @@ func TestSealedCacheFollowsTheFile(t *testing.T) {
 		t.Fatal(e)
 	}
 	check("changed during the read", "s", 1)
+}
+
+// Values are shared between requests: what a cache holds must have no part a
+// caller could write to.
+func TestSealedCacheValuesAreImmutable(t *testing.T) {
+	var immutable func(reflect.Type) bool
+	immutable = func(v reflect.Type) bool {
+		if v.Kind() == reflect.Struct {
+			for i := range v.NumField() {
+				if !immutable(v.Field(i).Type) {
+					return false
+				}
+			}
+			return true
+		}
+		return v.Kind() == reflect.String || v.Kind() == reflect.Bool || v.Kind() >= reflect.Int && v.Kind() <= reflect.Float64
+	}
+	if immutable(reflect.TypeFor[libraryRecording]()) || immutable(reflect.TypeFor[[]byte]()) {
+		t.Fatal("the check misses pointers or slices")
+	}
+	for _, c := range []any{(&libraryCatalogCache{}).sealed, (&libraryDurablePreviewCache{}).sealed} {
+		entries, _ := reflect.TypeOf(c).Elem().FieldByName("entries")
+		value, _ := entries.Type.Elem().FieldByName("value")
+		if !immutable(value.Type) {
+			t.Errorf("a cache retains the mutable type %s", value.Type)
+		}
+	}
+}
+
+// A file that now belongs to someone else is refused on its owner alone, even
+// if every other part of its stamp is the retained one.
+func TestSealedCacheRefusesForeignOwner(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "a.areel")
+	if e := os.WriteFile(path, nil, 0600); e != nil {
+		t.Fatal(e)
+	}
+	c := newSealedCache[string](8, 1<<20)
+	c.wallNow = func() time.Time { return time.Now().Add(10 * time.Second) }
+	foreign := false
+	c.stamp = func(path string) (fileStamp, bool) {
+		stamp, ok := sealedStamp(path)
+		if ok && foreign {
+			stamp.info.Sys().(*syscall.Stat_t).Uid++
+		}
+		return stamp, ok
+	}
+	load := func(reads int64) {
+		t.Helper()
+		before := c.misses.Load()
+		if _, e := c.load("a", path, func() (string, int, error) { return "", 0, nil }); e != nil || c.misses.Load()-before != reads {
+			t.Fatalf("%d reads, want %d: %v", c.misses.Load()-before, reads, e)
+		}
+	}
+	load(1)
+	load(0)
+	foreign = true
+	load(1)
+	load(1) // nor is it retained
+	foreign = false
+	load(1)
+	load(0)
+}
+
+// Values read together expire apart, and none outlives sealedAgeMax.
+func TestSealedCacheAgeIsBoundedAndSpread(t *testing.T) {
+	const n = libraryListPageMax
+	dir := t.TempDir()
+	c := newSealedCache[string](n, 1<<20)
+	wall := time.Now().Add(10 * time.Second)
+	c.wallNow = func() time.Time { return wall }
+	read := make([]time.Time, n)
+	for i := range n {
+		if e := os.WriteFile(filepath.Join(dir, fmt.Sprint(i)), nil, 0600); e != nil {
+			t.Fatal(e)
+		}
+	}
+	// One hour of a page of n sealed recordings polled every five seconds.
+	total, most := 0, 0
+	for poll := range 720 {
+		reads := 0
+		for i := range n {
+			id := fmt.Sprint(i)
+			if _, e := c.load(id, filepath.Join(dir, id), func() (string, int, error) {
+				reads++
+				read[i] = wall
+				return "", 0, nil
+			}); e != nil {
+				t.Fatal(e)
+			}
+			if age := wall.Sub(read[i]); age >= sealedAgeMax {
+				t.Fatalf("served a value %s old", age)
+			}
+		}
+		if poll == 0 {
+			if reads != n {
+				t.Fatalf("first poll read %d of %d", reads, n)
+			}
+		} else {
+			total, most = total+reads, max(most, reads)
+		}
+		wall = wall.Add(5 * time.Second)
+	}
+	// About 1.4 a poll; 16 in one poll is a one in 10^10 event.
+	if most > 16 || total > 720*3 || total < 720/2 {
+		t.Fatalf("%d reads in an hour, %d in one poll", total, most)
+	}
+	t.Logf("%.2f reads a poll, at most %d", float64(total)/719, most)
 }
 
 func TestSealedCacheBounds(t *testing.T) {
@@ -289,6 +398,88 @@ func TestLibraryCatalogRetainsSealedRows(t *testing.T) {
 	}
 }
 
+// Corruption that moves no stamp is served no longer than sealedAgeMax, then
+// refused as every fresh read refuses it.
+func TestLibraryCatalogNoticesSilentCorruption(t *testing.T) {
+	h, ids, paths := sealedCacheLibrary(t, 1)
+	c, d := h.catalog.sealed, h.durable
+	wall := time.Now().Add(10 * time.Second)
+	now := func() time.Time { return wall }
+	c.wallNow, d.sealed.wallNow = now, now
+	poll := func() (string, error) {
+		t.Helper()
+		page, e := libraryListCached(context.Background(), h.root, "", libraryListPageMax, c)
+		if e != nil {
+			t.Fatal(e)
+		}
+		d.Invalidate(ids[0])
+		_, preview := d.Get(context.Background(), ids[0])
+		for _, v := range page.Items {
+			if v.ID == ids[0] {
+				return v.Metadata, preview
+			}
+		}
+		return "", preview
+	}
+	if metadata, e := poll(); metadata != "observed" || e != nil {
+		t.Fatal(metadata, e)
+	}
+	raw, e := os.ReadFile(paths[0])
+	if e != nil {
+		t.Fatal(e)
+	}
+	digest := bytes.Index(raw, []byte(`"recording":"`+ids[0]))
+	if digest < 0 {
+		t.Fatal("no manifest in the fixture")
+	}
+	raw[digest+len(`"recording":"`)] ^= 1
+	if e = os.WriteFile(paths[0], raw, 0600); e != nil {
+		t.Fatal(e)
+	}
+	// As if the disk, not a write, had changed the bytes.
+	stamp, ok := sealedStamp(paths[0])
+	if !ok {
+		t.Fatal("no stamp")
+	}
+	row, still := c.entries[ids[0]], d.sealed.entries[ids[0]]
+	row.stamp, still.stamp = stamp, stamp
+	c.entries[ids[0]], d.sealed.entries[ids[0]] = row, still
+	if metadata, e := poll(); metadata != "observed" || e != nil {
+		t.Fatal("the fixture's corruption moved a stamp:", metadata, e)
+	}
+	wall = wall.Add(sealedAgeMax)
+	for range 2 {
+		if metadata, e := poll(); metadata != "unavailable" || e == nil {
+			t.Fatal("corruption served past sealedAgeMax:", metadata, e)
+		}
+	}
+}
+
+// Giving a sealed file to another user takes root, or a user namespace.
+func TestLibraryCatalogRefusesChownedFile(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("only root can chown")
+	}
+	h, ids, paths := sealedCacheLibrary(t, 2)
+	d := h.durable
+	for i, uid := range []int{0, 12, 0} {
+		if e := os.Chown(paths[0], uid, -1); e != nil {
+			t.Fatal(e)
+		}
+		for range 2 {
+			got, e := libraryListCached(context.Background(), h.root, "", libraryListPageMax, h.catalog.sealed)
+			want, we := libraryList(context.Background(), h.root, "", libraryListPageMax)
+			if (e == nil) != (uid == 0) || !reflect.DeepEqual(got, want) || fmt.Sprint(e) != fmt.Sprint(we) {
+				t.Fatalf("step %d, owner %d: %v, fresh read %v", i, uid, e, we)
+			}
+			d.Invalidate(ids[0])
+			if _, e = d.Get(context.Background(), ids[0]); (e == nil) != (uid == 0) {
+				t.Fatalf("step %d, owner %d: preview %v", i, uid, e)
+			}
+		}
+	}
+}
+
 func TestLibraryCatalogPollReadsSealedFilesOnce(t *testing.T) {
 	const n = 3
 	h, _, _ := sealedCacheLibrary(t, n)
@@ -358,7 +549,7 @@ func TestLibraryDurablePreviewRetainsSealedStill(t *testing.T) {
 		if e != nil {
 			t.Fatal(e)
 		}
-		if string(got.Cast) != string(want.cast) || got.LastChange != want.lastChange || got.Durable != want.durable || got.Fidelity != want.fidelity || got.Estimated != want.estimate {
+		if string(got.Cast) != want.cast || got.LastChange != want.lastChange || got.Durable != want.durable || got.Fidelity != want.fidelity || got.Estimated != want.estimate {
 			t.Fatalf("preview %d differs: %+v", i, got)
 		}
 		if !got.ObservedAt.After(observed) {
@@ -387,7 +578,7 @@ func TestLibraryDurablePreviewRetainsSealedStill(t *testing.T) {
 		if e := step.undo(); e != nil {
 			t.Fatal(e)
 		}
-		if got, e := get(); e != nil || string(got.Cast) != string(want.cast) {
+		if got, e := get(); e != nil || string(got.Cast) != want.cast {
 			t.Fatalf("%s undone: %v", step.name, e)
 		}
 	}

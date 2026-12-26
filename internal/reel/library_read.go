@@ -2,6 +2,7 @@ package reel
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -487,80 +488,60 @@ const (
 	librarySealedRowsMaxSize = 8 << 20
 )
 
-// libraryListRow reads one listed recording. sealed, when set, retains the
-// summaries of sealed recordings: a sealed state is always stopped or
-// interrupted (seal.Open refuses any other), so its summary never depends on
-// the time it was made. On an error the row is the unavailable one.
-func libraryListRow(root, id string, g *libraryGuard, sealed *sealedCache[libraryRecording]) (libraryRecording, error) {
-	row := libraryRecording{ID: id, Metadata: "unavailable", PersistedStatus: "unknown", LiveHealth: "not-checked", DateSource: "unknown", DurationSource: "unknown"}
+// libraryListRow reads one listed recording; on an error the row is the
+// unavailable one. sealed, when set, retains the summaries of sealed
+// recordings, encoded so that no two rows share memory. A sealed state is
+// always stopped or interrupted (seal.Open refuses any other), so its summary
+// never depends on the time it was made.
+func libraryListRow(root, id string, g *libraryGuard, sealed *sealedCache[string]) (libraryRecording, error) {
+	unavailable := libraryRecording{ID: id, Metadata: "unavailable", PersistedStatus: "unknown", LiveHealth: "not-checked", DateSource: "unknown", DurationSource: "unknown"}
 	loc, e := libraryLocate(root, id, g)
 	if e != nil {
-		return row, e
+		return unavailable, e
 	}
-	read := func() (libraryRecording, int, error) {
+	read := func() (libraryRecording, error) {
 		s, _, e := libraryStateAt(root, id, loc, g)
 		if e != nil {
-			return libraryRecording{}, 0, e
+			return unavailable, e
 		}
 		if fe := requireVisualFormat(s.Format); fe != nil {
 			// Listed, never read further: no preview, link or format.
-			unsupported := row
-			unsupported.Metadata, unsupported.Reason = "unsupported", fe.Error()
-			return unsupported, 0, nil
+			row := unavailable
+			row.Metadata, row.Reason = "unsupported", fe.Error()
+			return row, nil
 		}
-		v := librarySummary(s)
-		return v, v.textBytes(), nil
+		return librarySummary(s), nil
 	}
-	var v libraryRecording
-	if loc.Kind == "sealed" {
-		v, e = sealed.load(id, loc.Path, read)
-		v = v.clone()
+	var row libraryRecording
+	if loc.Kind == "sealed" && sealed != nil {
+		var raw string
+		raw, e = sealed.load(id, loc.Path, func() (string, int, error) {
+			row, e := read()
+			if e != nil {
+				return "", 0, e
+			}
+			raw, e := json.Marshal(row)
+			return string(raw), len(raw), e
+		})
+		if e == nil {
+			e = json.Unmarshal([]byte(raw), &row)
+		}
 	} else {
-		v, _, e = read()
+		row, e = read()
 	}
 	if e != nil {
-		return row, e
+		return unavailable, e
 	}
-	if v.Metadata == "observed" {
-		v = v.withSize(loc.Path)
+	if row.Metadata == "observed" {
+		row = row.withSize(loc.Path)
 	}
-	return v, nil
-}
-
-// clone copies what a listed summary points to. Summaries have no segments,
-// lifecycle or links yet; those are filled in per request.
-func (v libraryRecording) clone() libraryRecording {
-	v.Target = clonePointer(v.Target)
-	v.Context = clonePointer(v.Context)
-	v.RecordedAt = clonePointer(v.RecordedAt)
-	v.EndedAt = clonePointer(v.EndedAt)
-	v.DurationSeconds = clonePointer(v.DurationSeconds)
-	return v
-}
-func clonePointer[T any](p *T) *T {
-	if p == nil {
-		return nil
-	}
-	v := *p
-	return &v
-}
-
-// textBytes is the size of a listed summary's variable-length text.
-func (v libraryRecording) textBytes() int {
-	n := len(v.Repository) + len(v.Workspace)
-	if v.Target != nil {
-		n += len(v.Target.Backend) + len(v.Target.Instance) + len(v.Target.Name)
-	}
-	if v.Context != nil {
-		n += len(v.Context.WorkingDirectory) + len(v.Context.JJMain) + len(v.Context.JJMainSource)
-	}
-	return n
+	return row, nil
 }
 
 func libraryList(ctx context.Context, root, after string, limit int) (libraryPage, error) {
 	return libraryListCached(ctx, root, after, limit, nil)
 }
-func libraryListCached(ctx context.Context, root, after string, limit int, sealed *sealedCache[libraryRecording]) (page libraryPage, err error) {
+func libraryListCached(ctx context.Context, root, after string, limit int, sealed *sealedCache[string]) (page libraryPage, err error) {
 	defer func() {
 		if err != nil {
 			page = libraryPage{}

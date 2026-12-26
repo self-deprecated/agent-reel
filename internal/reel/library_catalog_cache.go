@@ -217,8 +217,9 @@ type libraryCatalogCache struct {
 	rootInfo os.FileInfo
 	cache    *overviewCache[libraryCatalogKey, []byte]
 	// sealed outlives the two-second observations: a refresh proves each
-	// sealed file unchanged instead of authenticating it again.
-	sealed *sealedCache[libraryRecording]
+	// sealed file unchanged instead of authenticating it again. It holds rows
+	// as JSON (libraryListRow).
+	sealed *sealedCache[string]
 	list   func(context.Context, string, string, int) (libraryPage, error)
 }
 
@@ -236,7 +237,7 @@ func newLibraryCatalogCache(root string) (*libraryCatalogCache, error) {
 	if err != nil {
 		return nil, err
 	}
-	sealed := newSealedCache[libraryRecording](librarySealedRowsMax, librarySealedRowsMaxSize)
+	sealed := newSealedCache[string](librarySealedRowsMax, librarySealedRowsMaxSize)
 	list := func(ctx context.Context, root, after string, limit int) (libraryPage, error) {
 		return libraryListCached(ctx, root, after, limit, sealed)
 	}

@@ -1,7 +1,6 @@
 package reel
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -182,10 +181,9 @@ func libraryVisualSegmentPreview(ctx context.Context, root, id string, number in
 
 // visualDurableStill is one cached durable observation: the still of the
 // recording's newest committed view and the fact headers of the same read.
-// Cached values are immutable; Get copies the cast.
+// Every field is an immutable string; Get copies the cast.
 type visualDurableStill struct {
-	cast                                    []byte
-	lastChange, durable, fidelity, estimate string
+	cast, lastChange, durable, fidelity, estimate string
 }
 
 // libraryDurablePreview is what the preview-durable route serves.
@@ -250,7 +248,7 @@ func loadVisualDurableStill(ctx context.Context, root, id string) (visualDurable
 	if observation.newest == nil || cast == nil {
 		return visualDurableStill{}, errVisualNoView
 	}
-	still := visualDurableStill{cast: cast}
+	still := visualDurableStill{cast: string(cast)}
 	still.lastChange, still.durable, still.fidelity, still.estimate = visualFactsHeaders(observation.facts)
 	return still, nil
 }
@@ -294,7 +292,7 @@ func (c *libraryDurablePreviewCache) Get(ctx context.Context, id string) (librar
 		return zero, err
 	}
 	v := observed.Value
-	return libraryDurablePreview{Cast: bytes.Clone(v.cast), ObservedAt: observed.ObservedAt, LastChange: v.lastChange, Durable: v.durable, Fidelity: v.fidelity, Estimated: v.estimate}, nil
+	return libraryDurablePreview{Cast: []byte(v.cast), ObservedAt: observed.ObservedAt, LastChange: v.lastChange, Durable: v.durable, Fidelity: v.fidelity, Estimated: v.estimate}, nil
 }
 
 // still loads id's still, or returns the one retained for its unchanged sealed
