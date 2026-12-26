@@ -127,9 +127,9 @@ if (parent === window && location.pathname.startsWith('/player/')) {
     if (bar && extras.parentElement !== bar) bar.append(extras);
     const elapsed = host.querySelector('.ap-time-elapsed');
     if (elapsed && duration !== null && elapsed.dataset.duration !== clock(duration)) elapsed.dataset.duration = clock(duration);
-    for (const marker of host.querySelectorAll('.ap-marker-container')) {
-      const who = whoOf(marker.querySelector('.ap-tooltip')?.textContent);
-      if (marker.dataset.who !== who) marker.dataset.who = who;
+    // Runs on every change of the screen: a tick keeps its label, so once will do.
+    for (const marker of host.querySelectorAll('.ap-marker-container:not([data-who])')) {
+      marker.dataset.who = whoOf(marker.querySelector('.ap-tooltip')?.textContent);
     }
   };
   const readDuration = async () => {
