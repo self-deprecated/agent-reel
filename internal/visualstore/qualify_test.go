@@ -1365,7 +1365,7 @@ func TestSalvageAcrossSegments(t *testing.T) {
 
 // TestWALWithActiveReaders keeps a reader taking short transactions in a loop
 // while the writer makes 20,000 idle commits with a new view every 500. The WAL
-// stays within journal_size_limit plus 4 MiB of slack, allocated bytes settle,
+// stays within 20 MiB, allocated bytes settle,
 // and the Go heap in use stays under 64 MiB. The heap bound covers Go memory
 // only: modernc's SQLite page cache lives in its own mmap-backed allocator and
 // is bounded separately by cache_size.

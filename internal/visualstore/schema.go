@@ -214,6 +214,11 @@ CREATE TABLE completion(
 ) STRICT;
 `
 
+// walSizeLimit cuts the log file to the checkpoint bound when the log restarts
+// after a checkpoint. SQLite otherwise keeps the file at its largest size, and
+// checkpoint, which reads that size, would run after every later commit.
+var walSizeLimit = "journal_size_limit(" + strconv.Itoa(checkpointWALBytes) + ")"
+
 // connection pragmas. journal_mode and journal_size_limit are writer-only: a
 // read-only connection cannot change a persistent journal property, so a reader
 // verifies journal_mode instead of setting it.
@@ -228,7 +233,7 @@ var (
 	}
 	writerPragmas = []string{
 		"journal_mode(WAL)",
-		"journal_size_limit(16777216)",
+		walSizeLimit,
 	}
 	// createPragmas turn the new, empty database file into a WAL database, in
 	// this order. The conversion always uses a rollback journal; kept in memory
@@ -260,7 +265,7 @@ func dsn(path string, mode openMode) string {
 	case modeCreate:
 		// openDatabase runs createPragmas itself: the driver sorts these.
 		q.Set("_txlock", "immediate")
-		pragmas = append(pragmas, "journal_size_limit(16777216)")
+		pragmas = append(pragmas, walSizeLimit)
 	case modeWrite:
 		q.Set("_txlock", "immediate")
 		pragmas = append(pragmas, writerPragmas...)

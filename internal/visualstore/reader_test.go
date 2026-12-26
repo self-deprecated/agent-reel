@@ -2,6 +2,7 @@ package visualstore
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"os"
@@ -372,6 +373,95 @@ func TestCheckpointBoundsTheWAL(t *testing.T) {
 	if final.Size() > settled.Size() {
 		t.Fatalf("2,000 idle commits grew the log from %d to %d bytes", settled.Size(), final.Size())
 	}
+}
+
+// TestCheckpointIsNotRepeatedPerCommit: once a log has passed the checkpoint
+// bound, its file is cut back to exactly that bound when the log restarts, so
+// the commits that follow do not each run a checkpoint. A reader makes the log
+// pass the bound, in a live store and in one reopened with the log still there.
+func TestCheckpointIsNotRepeatedPerCommit(t *testing.T) {
+	s, dir := create(t)
+	begin(t, s, 1)
+	checkpoints, views := 0, 0
+	commit := func() {
+		t.Helper()
+		views++
+		lines := make([]string, 64)
+		for i := range lines {
+			lines[i] = fmt.Sprintf("distinct-%d-%d-%x", views, i, views*7919+i)
+		}
+		if _, err := s.Record(View{Segment: 1, Point: at(int64(views), visualtime.Time(views)), Screen: screen(64, 64, lines...)}); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.Commit(visualtime.Cutoff{Segment: 1, Source: at(int64(views), visualtime.Time(views)), Presentations: uint64(views)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	count := func() {
+		s.hook = func(point string) error {
+			if point == "checkpoint" {
+				checkpoints++
+			}
+			return nil
+		}
+	}
+	// restarts proves that the commits after a large log pay for it once.
+	restarts := func(t *testing.T) {
+		t.Helper()
+		commit() // checkpoints the whole log
+		commit() // restarts it
+		if size := walSize(t, dir); size != checkpointWALBytes {
+			t.Fatalf("the restarted log is %d bytes, not cut to %d", size, checkpointWALBytes)
+		}
+		checkpoints = 0
+		for range 10 {
+			commit()
+		}
+		if checkpoints != 0 {
+			t.Fatalf("10 small commits after the log restarted ran %d checkpoints", checkpoints)
+		}
+	}
+	count()
+	commit()
+	r, err := OpenReader(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	hold := func(during func()) {
+		t.Helper()
+		if err := r.read(context.Background(), func(tx *sql.Tx) error {
+			var n int
+			if err := tx.QueryRow(`SELECT COUNT(*) FROM "rows"`).Scan(&n); err != nil {
+				return err
+			}
+			for walSize(t, dir) <= 2*checkpointWALBytes {
+				commit()
+			}
+			during()
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	hold(func() {})
+	if checkpoints == 0 {
+		t.Fatal("the held log never asked for a checkpoint")
+	}
+	restarts(t)
+	hold(func() {
+		// The reader keeps SQLite from removing the log with its last connection.
+		if err := s.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if s, err = Open(dir); err != nil {
+			t.Fatal(err)
+		}
+		count()
+	})
+	t.Cleanup(func() { _ = s.Close() })
+	restarts(t)
+	clean(t, verifyStore(t, dir, &Expectation{Views: int64(views), Chain: s.committedChain}), StatusIncomplete)
 }
 
 // TestSeparateProcessReader re-executes this test binary as a second process, so
