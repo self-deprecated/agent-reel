@@ -49,7 +49,7 @@ func Record(ctx context.Context, t *Timeline, out string, o RecordOptions) (err 
 	}
 
 	w, h := t.Playback.Width, t.Playback.Height
-	opts := append(chromedp.DefaultExecAllocatorOptions[:], chromedp.ExecPath(o.Chromium), chromedp.UserDataDir(filepath.Join(dir, "profile")),
+	opts := append(chromedp.DefaultExecAllocatorOptions[:], chromedp.ExecPath(o.Chromium), chromedp.WSURLReadTimeout(2*time.Minute), chromedp.UserDataDir(filepath.Join(dir, "profile")),
 		chromedp.WindowSize(w, h), chromedp.Flag("hide-scrollbars", true), chromedp.Flag("force-color-profile", "srgb"))
 	if os.Geteuid() == 0 {
 		opts = append(opts, chromedp.NoSandbox)
