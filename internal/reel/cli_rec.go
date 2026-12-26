@@ -2,12 +2,16 @@ package reel
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/self-deprecated/agent-reel/internal/seal"
 )
 
 // Recording arguments (REC): a full 32-hex ID, a unique prefix of at least 4
@@ -129,23 +133,86 @@ func recordingStarted(v State) time.Time {
 	return t
 }
 
+// latestRecording is the recording with the latest start (the first of ids
+// among equals), skipping those that cannot be read.
 func latestRecording(root string, ids []string, templates ...string) (string, error) {
 	store := &Store{Root: root, SealName: firstSealName(templates)}
-	best, bestAt := "", time.Time{}
+	return store.newest(store.rank(ids))
+}
+
+// rankedRecording is a recording and its start. Only one read by Store.read
+// may be selected.
+type rankedRecording struct {
+	id   string
+	at   time.Time
+	read bool
+}
+
+func (s *Store) readRanked(id string) (rankedRecording, bool) {
+	v, e := s.read(id)
+	return rankedRecording{id, recordingStarted(v), true}, e == nil
+}
+
+// rank reads the start of every recording in ids, in order: of a sealed file by
+// a cheap read of its embedded state, of any other by Store.read.
+func (s *Store) rank(ids []string) []rankedRecording {
+	g := newLibraryGuard(withSealName(context.Background(), s.SealName))
+	// One listing serves every lookup by a custom seal name.
+	g.rootEntries, _ = boundedLibraryEntries(s.Root, g, recScanMax)
+	rows := make([]rankedRecording, 0, len(ids))
 	for _, id := range ids {
-		v, e := store.read(id)
-		if e != nil {
-			continue
+		at, ok := peekStarted(s.Root, id, g)
+		row := rankedRecording{id: id, at: at}
+		if !ok {
+			row, ok = s.readRanked(id)
 		}
-		at := recordingStarted(v)
-		if best == "" || at.After(bestAt) {
-			best, bestAt = id, at
+		if ok {
+			rows = append(rows, row)
 		}
 	}
-	if best == "" {
-		return "", fmt.Errorf("no recordings in %s", root)
+	return rows
+}
+
+// newest is the first of the latest rows that Store.read confirms. A row it
+// refuses is dropped; one it reads differently is ranked again.
+func (s *Store) newest(rows []rankedRecording) (string, error) {
+	for len(rows) > 0 {
+		best := 0
+		for i, row := range rows {
+			if row.at.After(rows[best].at) {
+				best = i
+			}
+		}
+		if rows[best].read {
+			return rows[best].id, nil
+		}
+		if row, ok := s.readRanked(rows[best].id); ok {
+			rows[best] = row
+		} else {
+			rows = slices.Delete(rows, best, best+1)
+		}
 	}
-	return best, nil
+	return "", fmt.Errorf("no recordings in %s", s.Root)
+}
+
+// peekStarted is a sealed recording's start by seal.PeekState; ok is false when
+// the recording needs store.read.
+func peekStarted(root, id string, g *libraryGuard) (at time.Time, ok bool) {
+	loc, e := libraryLocate(root, id, g)
+	if e != nil || loc.Kind != "sealed" {
+		return at, false
+	}
+	raw, e := seal.PeekState(loc.Path)
+	if e != nil {
+		return at, false
+	}
+	// Plain decoding is enough to rank: Store.read, which selects, decodes the
+	// same bytes strictly into the same type.
+	var v State
+	if json.Unmarshal(raw, &v) != nil || v.ID != id {
+		return at, false
+	}
+	return recordingStarted(v), true
 }
 
 // currentRecording resolves "@" read-only: the backend target of the caller's
