@@ -10,6 +10,7 @@
 // may start. An idle renderer is retired when its batch ends.
 import '/assets/search-adapter.mjs'; // text search box (library and rail)
 import { abortError, bounded, crop, openRendererDocument, paintCast, previewCastMax } from '/assets/snapshot-renderer.mjs';
+import * as themes from '/assets/themes.mjs';
 const visible = new Set();
 const due = new WeakMap();
 let active, stopped = false, batchAt = 0;
@@ -23,6 +24,18 @@ function alive(job) { return current(job) && !job.controller.signal.aborted; }
 // current-screen captions are unchanged.
 const durableURL = url => typeof url === 'string' && url.endsWith('/preview-durable');
 const screenName = card => durableURL(card.dataset.previewUrl) ? 'Durable screen' : 'Current screen';
+// A sealed recording's file never changes, so its card keeps its still once
+// painted. settled holds what else that still was painted for, the terminal
+// colours and the card height its crop fits; the card is painted again only
+// when those differ. Every other card, interrupted ones included, keeps
+// refreshing.
+const settled = new WeakMap();
+const look = card => `${themes.format(themes.current(document.querySelector('#app')?.dataset.themeDefault))} ${card.clientHeight}`;
+// When the catalog on show was observed, for a card it shows as sealed. The
+// server may answer with a still observed shortly before: that one can predate
+// the seal, so it does not settle the card.
+const sealedAt = card => card.dataset.previewSealed === undefined ? NaN
+  : Date.parse(document.querySelector('[data-catalog-observation]')?.dataset.catalogObservation);
 let renderer = null;
 function retireRenderer() { renderer?.frame.remove(); renderer = null; }
 function openRenderer() {
@@ -98,6 +111,7 @@ async function paint(job) {
     caption.title = observed.toISOString();
     job.card.dataset.previewState = 'ready';
     if (fallback) job.card.dataset.previewFallback = 'durable'; else delete job.card.dataset.previewFallback;
+    if (observed.getTime() > job.sealedAt) settled.set(job.card, job.look);
   } catch {
     if (current(job)) {
       job.card.querySelector('.preview-snapshot')?.remove();
@@ -122,11 +136,12 @@ async function batch() {
   for (const card of [...visible]) {
     if(stopped || document.hidden) return false;
     if (!visible.has(card) || !card.isConnected || (due.get(card) ?? 0) > Date.now()) continue;
+    if (settled.has(card) && settled.get(card) === look(card)) continue;
     if (++count > 8) return !failed && [...visible].some(other => other.isConnected && !due.has(other));
     // Rotate attempted cards to the end: a busy/failing card cannot starve peers.
     visible.delete(card); visible.add(card);
-    const job = { card, url: card.dataset.previewUrl, controller: new AbortController(), frame: null };
-    active = job;
+    const job = { card, url: card.dataset.previewUrl, controller: new AbortController(), frame: null, look: look(card), sealedAt: sealedAt(card) };
+    active = job; settled.delete(card);
     card.dataset.previewState = 'loading';
     if (!card.querySelector('.preview-snapshot')) card.querySelector('[data-preview-status]').textContent = durableURL(job.url) ? 'Loading durable screen…' : 'Loading current screen…';
     const timeout = setTimeout(() => job.controller.abort(), 12000);
@@ -146,7 +161,7 @@ const observer = new IntersectionObserver(entries => {
       if (active?.card === entry.target) active.controller.abort();
       entry.target.querySelector('.preview-snapshot')?.remove();
       entry.target.querySelector('[data-preview-status]').textContent = `${screenName(entry.target)} not loaded`;
-      delete entry.target.dataset.previewState; due.delete(entry.target);
+      delete entry.target.dataset.previewState; due.delete(entry.target); settled.delete(entry.target);
     }
   }
   void pump();
@@ -203,7 +218,7 @@ async function refreshCatalog(force = false) {
           if(active?.card===beforePreview){active.controller.abort();if(active.frame)retireRenderer();}
           beforePreview.replaceWith(afterPreview);
           if(afterPreview.dataset.previewUrl) observer.observe(afterPreview);
-        }
+        } else beforePreview.toggleAttribute('data-preview-sealed',afterPreview.hasAttribute('data-preview-sealed'));
         for (const selector of ['.card-badges','.card-body']) {
           const before=previous.querySelector(selector), after=card.querySelector(selector);
           if (before && after && before.outerHTML!==after.outerHTML) before.replaceWith(after);
