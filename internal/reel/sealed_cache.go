@@ -35,8 +35,12 @@ type sealedCache[V any] struct {
 	bytes                int
 	maxEntries, maxBytes int
 
-	grace   time.Duration
+	grace time.Duration
+	// wallNow has no monotonic reading: Go would compare those instead and hide
+	// a wall clock that was set back. running is never set back, so sealedAgeMax
+	// holds even then.
 	wallNow func() time.Time
+	running func() time.Duration
 	stamp   func(path string) (fileStamp, bool)
 
 	hits   atomic.Int64
@@ -47,10 +51,15 @@ type sealedEntry[V any] struct {
 	size              int
 	stamp             fileStamp
 	cachedAt, expires time.Time
+	expiresRunning    time.Duration
 }
 
 func newSealedCache[V any](entries, bytes int) *sealedCache[V] {
-	return &sealedCache[V]{entries: map[string]sealedEntry[V]{}, maxEntries: entries, maxBytes: bytes, grace: listCacheGraceDefault, wallNow: time.Now, stamp: sealedStamp}
+	made := time.Now()
+	return &sealedCache[V]{entries: map[string]sealedEntry[V]{}, maxEntries: entries, maxBytes: bytes, grace: listCacheGraceDefault,
+		wallNow: func() time.Time { return time.Now().Round(0) },
+		running: func() time.Duration { return time.Since(made) },
+		stamp:   sealedStamp}
 }
 
 // sealedStamp stamps a sealed file. Like seal.Open it refuses a file with a
@@ -85,8 +94,8 @@ func (c *sealedCache[V]) load(id, path string, read func() (V, int, error)) (V, 
 		value, _, err := read()
 		return value, err
 	}
-	started := c.wallNow()
-	if value, ok := c.lookup(id, path, started); ok {
+	started, running := c.wallNow(), c.running()
+	if value, ok := c.lookup(id, path, started, running); ok {
 		c.hits.Add(1)
 		return value, nil
 	}
@@ -96,19 +105,20 @@ func (c *sealedCache[V]) load(id, path string, read func() (V, int, error)) (V, 
 	if err != nil || !stamped || !stampsSafeToCache([]fileStamp{stamp}, started, c.grace) || !c.unchanged(stamp) {
 		return value, err
 	}
-	expires := started.Add(sealedAgeMax/2 + rand.N(sealedAgeMax/2))
-	c.store(id, sealedEntry[V]{value: value, size: size + sealedEntryBytes + len(path), stamp: stamp, cachedAt: started, expires: expires})
+	life := sealedAgeMax/2 + rand.N(sealedAgeMax/2)
+	c.store(id, sealedEntry[V]{value: value, size: size + sealedEntryBytes + len(path), stamp: stamp, cachedAt: started, expires: started.Add(life), expiresRunning: running + life})
 	return value, nil
 }
 
-func (c *sealedCache[V]) lookup(id, path string, wall time.Time) (value V, ok bool) {
+func (c *sealedCache[V]) lookup(id, path string, wall time.Time, running time.Duration) (value V, ok bool) {
 	c.mu.Lock()
 	entry, ok := c.entries[id]
 	c.mu.Unlock()
 	if !ok {
 		return value, false
 	}
-	if entry.stamp.path != path || wall.Before(entry.cachedAt) || !wall.Before(entry.expires) || !c.unchanged(entry.stamp) {
+	aged := wall.Before(entry.cachedAt) || !wall.Before(entry.expires) || running >= entry.expiresRunning
+	if aged || entry.stamp.path != path || !c.unchanged(entry.stamp) {
 		c.mu.Lock()
 		c.drop(id)
 		c.mu.Unlock()

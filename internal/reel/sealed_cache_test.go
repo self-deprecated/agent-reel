@@ -398,6 +398,45 @@ func TestLibraryCatalogRetainsSealedRows(t *testing.T) {
 	}
 }
 
+// The production clocks, not injected ones: a monotonic reading in the wall
+// time would make every comparison ignore a wall clock that was set.
+func TestSealedCacheProductionClocks(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "a.areel")
+	if e := os.WriteFile(path, nil, 0600); e != nil {
+		t.Fatal(e)
+	}
+	c := newSealedCache[string](8, 1<<20)
+	if now := c.wallNow(); now != now.Round(0) || time.Since(now).Abs() > time.Minute {
+		t.Fatalf("not a plain wall clock: %s", now)
+	}
+	if a, b := c.running(), c.running(); a < 0 || b < a || b > time.Minute {
+		t.Fatalf("not a running time: %s, %s", a, b)
+	}
+	c.grace = 0
+	load := func(step string, reads int64) {
+		t.Helper()
+		before := c.misses.Load()
+		if _, e := c.load("a", path, func() (string, int, error) { return "", 0, nil }); e != nil || c.misses.Load()-before != reads {
+			t.Fatalf("%s: %d reads, want %d: %v", step, c.misses.Load()-before, reads, e)
+		}
+	}
+	load("first", 1)
+	load("unchanged", 0)
+	wallNow, running := c.wallNow, c.running
+	set := func(by time.Duration) { c.wallNow = func() time.Time { return wallNow().Add(by) } }
+	set(-time.Hour)
+	load("set back to before the read", 1)
+	load("unchanged after it", 0)
+	set(0)
+	load("set forward past the age", 1)
+	load("unchanged after it", 0)
+	// Set back again and again to just after the read, the wall clock never
+	// reaches the age; the running time does.
+	c.wallNow = func() time.Time { return c.entries["a"].cachedAt }
+	c.running = func() time.Duration { return running() + sealedAgeMax }
+	load("set back within the age", 1)
+}
+
 // Corruption that moves no stamp is served no longer than sealedAgeMax, then
 // refused as every fresh read refuses it.
 func TestLibraryCatalogNoticesSilentCorruption(t *testing.T) {
