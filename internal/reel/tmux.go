@@ -127,9 +127,9 @@ func (x *Tmux) query(ctx context.Context, socket string, args ...string) (string
 // still has one (its last size) and is recorded as is. Clients that ignore
 // their size (the recorder's own) are not counted.
 func (x *Tmux) Observe(ctx context.Context, t Target) (Observation, error) {
-	o := Observation{At: time.Now().UTC(), GeometrySupport: "supported", Readiness: "unverified", Visibility: "unknown", Uncertainty: "point-in-time query; no atomic first-frame guarantee; the current window plus status lines at the window's size; while recording, geometry is re-observed at most every 1.5s after output and about every 30s without any; a changed size is normally followed within about 1.5s, at worst about 30s late"}
+	o := Observation{At: time.Now().UTC(), GeometrySupport: "supported", Readiness: "unverified", Visibility: "unknown", Uncertainty: "point-in-time query; no atomic first-frame guarantee; the current window plus status lines at the window's size; while recording, geometry is re-observed about every 1.5s after a change on screen and about every 5s otherwise, and a changed size is followed up to one such interval late"}
 	var e error
-	if o.Geometry, e = x.geometry(ctx, t); e != nil {
+	if o.Geometry, e = x.geometry(ctx, t, Geometry{}); e != nil {
 		return o, e
 	}
 	clients, e := x.query(ctx, t.Address, "list-clients", "-t", "="+t.Name, "-F", "#{client_flags}")
@@ -141,7 +141,7 @@ func (x *Tmux) Observe(ctx context.Context, t Target) (Observation, error) {
 }
 
 // geometry is Observe's geometry alone, in one query.
-func (x *Tmux) geometry(ctx context.Context, t Target) (Geometry, error) {
+func (x *Tmux) geometry(ctx context.Context, t Target, _ Geometry) (Geometry, error) {
 	if e := x.validate(ctx, t); e != nil {
 		return Geometry{}, e
 	}

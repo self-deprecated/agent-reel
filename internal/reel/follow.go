@@ -13,28 +13,66 @@ import (
 // two re-observations.
 const followInterval = 1500 * time.Millisecond
 
-// followFallback is about the longest a segment goes without a re-observation,
-// whatever its view shows.
-const followFallback = 30 * time.Second
+// followFallback is the longest a segment goes without a re-observation. It
+// bounds how late any size change is followed, whatever the view shows.
+const followFallback = 5 * time.Second
 
-// followLooks is how many queries in a row may find the same size, or fail, one
-// interval apart, before they back off. On a loaded machine a query can time
-// out or answer with the old size just when a size change is waiting.
-const followLooks = 6
+// followLooks is how many re-observations, one interval apart, follow the last
+// activity. More than one, because a busy server may answer with the old size
+// or not at all just after it redrew for a new one.
+const followLooks = 3
 
-// followActivity counts what the recorder's view of the target received. A
-// size change makes the backend redraw the view, so a view that received
-// nothing needs no query. Changes is evidence by itself. Repaints, when set,
-// counts output that may only be the backend's answer to a query: Zellij
-// repaints every view when queried, by this recorder or anyone else.
-type followActivity struct {
-	Changes  func() int64
-	Repaints func() int64
+// followPace decides when a segment re-observes its target: every interval
+// while the recorder's view shows activity and for followLooks after it, else
+// every fallback. A wrong guess therefore costs at most the fallback, and never
+// more queries than one per interval.
+type followPace struct {
+	activity           func() int64 // changes whenever the view did something
+	interval, fallback time.Duration
+
+	seen    int64     // activity at the latest look
+	looks   int       // re-observations since activity
+	last    time.Time // latest re-observation
+	failing bool      // it failed
 }
 
-// viewChanges counts the calls that find other cells or another size than the
-// call before. A repaint that ends where it began does not count, whatever it
-// showed on the way: a floating pane is drawn over the pane below it.
+func newFollowPace(activity func() int64, now time.Time) *followPace {
+	return &followPace{activity: activity, interval: followInterval, fallback: followFallback, seen: activity(), last: now}
+}
+
+// due reports whether to re-observe now. Activity is read first, so what
+// happens during the re-observation is noticed at the next look.
+func (p *followPace) due(now time.Time) bool {
+	if n := p.activity(); n != p.seen {
+		p.seen, p.looks = n, 0
+	}
+	wait := p.interval
+	if p.looks >= followLooks {
+		wait = p.fallback
+	}
+	// Looks are an interval apart give or take the ticker's jitter, which must
+	// not put one off to the next look.
+	if now.Sub(p.last) < wait-p.interval/2 {
+		return false
+	}
+	p.last = now
+	p.looks++
+	return true
+}
+
+// answered takes the outcome of a re-observation. One that newly fails counts as
+// activity: it may have missed a size change, so it is repeated soon.
+func (p *followPace) answered(err error) {
+	if err != nil && !p.failing {
+		p.looks = 0
+	}
+	p.failing = err != nil
+}
+
+// viewChanges is activity for a backend that repaints its views when queried,
+// where output alone proves nothing: it counts the calls that find other cells
+// or another size than the call before. A repaint that ends where it began does
+// not count, whatever it showed on the way.
 func viewChanges(view func() castexport.Screen) func() int64 {
 	var last castexport.Screen
 	var changes int64
@@ -46,99 +84,6 @@ func viewChanges(view func() castexport.Screen) func() int64 {
 			changes++
 		}
 		return changes
-	}
-}
-
-// followPace decides when a segment re-observes its target.
-type followPace struct {
-	activity           followActivity
-	interval, fallback time.Duration
-
-	changes, repaints int64         // counts already acted on
-	settling          bool          // the last query's own repaint may still arrive
-	last              time.Time     // latest query
-	poll              time.Duration // from last to a query without any activity
-	repainted         time.Time     // latest query made for a repaint alone
-	repaintWait       time.Duration // from repainted to the next such query
-	forRepaint        bool          // the latest query is one
-	looks             int           // answers since the last wake that found the same size
-	failures          int           // failed queries in a row
-}
-
-func newFollowPace(a followActivity, interval, fallback time.Duration, now time.Time) *followPace {
-	// changes starts below any count, so the first look queries.
-	return &followPace{activity: a, interval: interval, fallback: fallback, changes: -1, last: now}
-}
-
-// due reports whether to query now. The counters are read before the query, so
-// activity during it is looked at again.
-func (p *followPace) due(now time.Time) bool {
-	changes, repaints := p.activity.Changes(), int64(0)
-	if p.activity.Repaints != nil {
-		repaints = p.activity.Repaints()
-	}
-	if p.settling {
-		p.settling, p.repaints = false, repaints
-	}
-	// Looks are an interval apart give or take the ticker's jitter, which must
-	// not make a wait one look longer.
-	passed := func(wait time.Duration, since time.Time) bool { return now.Sub(since) >= wait-p.interval/2 }
-	changed := changes != p.changes
-	repaint := repaints != p.repaints && passed(p.repaintWait, p.repainted)
-	if !changed && !repaint && !passed(p.wait(), p.last) {
-		return false
-	}
-	// A lone repaint is as good as a change. One soon after a query may be that
-	// query's, late, and frequent ones other recorders', which must not keep
-	// each other going.
-	if changed || repaint && passed(4*p.interval, p.last) && passed(2*p.fallback, p.repainted) {
-		p.wake()
-	}
-	p.forRepaint = repaint && !changed
-	p.changes, p.repaints, p.last = changes, repaints, now
-	return true
-}
-
-// wait is how long after the latest query the next one is due without any
-// activity. A failed query is retried without forgetting how long the target
-// was idle: a loaded server may fail every few queries.
-func (p *followPace) wait() time.Duration {
-	if p.failures == 0 {
-		return p.poll
-	}
-	return min(p.interval<<min(max(p.failures-followLooks, 0), 10), p.fallback)
-}
-
-// wake starts the quick looks over.
-func (p *followPace) wake() {
-	p.poll, p.looks, p.failures = p.interval, 0, 0
-	p.repainted, p.repaintWait = time.Time{}, 0
-}
-
-// queried takes the outcome of the query that due asked for. One whose own
-// repaint can hide the redraw of a size change is repeated each interval at
-// first and then backs off to the fallback. Any other answer holds until the
-// view changes.
-func (p *followPace) queried(resized, failed bool) {
-	p.settling = p.activity.Repaints != nil
-	if resized {
-		p.wake()
-		return
-	}
-	if p.forRepaint {
-		p.repainted, p.repaintWait = p.last, min(2*max(p.repaintWait, p.interval), p.fallback)
-	}
-	if failed {
-		p.failures++
-		return
-	}
-	p.failures = 0
-	if !p.settling {
-		p.poll = p.fallback
-		return
-	}
-	if p.looks++; p.looks > followLooks {
-		p.poll = min(2*p.poll, p.fallback)
 	}
 }
 

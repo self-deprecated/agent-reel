@@ -220,7 +220,7 @@ func TestTmuxSessionEndInterrupts(t *testing.T) {
 }
 
 // Resizes of an idle session that change nothing on screen (no status line, a
-// lone prompt) are followed from tmux's redraw, well before the fallback.
+// lone prompt) are followed.
 func TestTmuxFollowsInvisibleResize(t *testing.T) {
 	x, name := throwawayTmux(t, 100, 30)
 	tmuxRun(t, x, "set-option", "-g", "status", "off")
@@ -250,4 +250,18 @@ func TestTmuxFollowsInvisibleResize(t *testing.T) {
 			return observer.Observation().Follow.Current == g
 		})
 	}
+}
+
+func TestTmuxLateFollowFootage(t *testing.T) {
+	x, name := throwawayTmux(t, 100, 30)
+	tmuxRun(t, x, "set-option", "-g", "status", "off")
+	panes := t.TempDir()
+	tmuxRun(t, x, "respawn-pane", "-k", "-t", "="+name+":", "exec /bin/sh -c "+shellQuote(lateFollowScript)+" "+shellQuote(panes)+" GROWN SHRUNK")
+	target, err := x.Resolve(context.Background(), name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lateFollowFootage(t, x.recorder(), target, panes, func(g Geometry) {
+		tmuxRun(t, x, "resize-window", "-t", "="+name+":", "-x", fmt.Sprint(g.Columns), "-y", fmt.Sprint(g.Rows))
+	})
 }

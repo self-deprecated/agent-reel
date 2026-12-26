@@ -177,8 +177,11 @@ func (c *capture) Stop(ctx context.Context) error {
 
 }
 func (z *Zellij) Start(ctx context.Context, t Target, spec CaptureSpec) (Observer, error) {
-	return startRecorder(ctx, recorderSpec{Executable: z.Executable, Asciinema: z.Asciinema, Self: z.Self, Helper: z.Helper,
-		Check: z.Check, Observe: z.Observe, QueriesRepaint: true, Env: cleanCaptureEnv(t.Address)}, t, spec)
+	return startRecorder(ctx, z.recorder(t), t, spec)
+}
+func (z *Zellij) recorder(t Target) recorderSpec {
+	return recorderSpec{Executable: z.Executable, Asciinema: z.Asciinema, Self: z.Self, Helper: z.Helper,
+		Check: z.Check, Observe: z.Observe, Geometry: z.geometry, QueriesRepaint: true, Env: cleanCaptureEnv(t.Address)}
 }
 
 // recorderSpec is what starting a capture needs from a backend: its client
@@ -188,9 +191,8 @@ type recorderSpec struct {
 	Executable, Asciinema, Self, Helper string
 	Check                               func(context.Context) error
 	Observe                             func(context.Context, Target) (Observation, error)
-	// Geometry is Observe's geometry alone, asked while recording; nil uses
-	// Observe.
-	Geometry func(context.Context, Target) (Geometry, error)
+	// Geometry is Observe's geometry, asked while recording at the given size.
+	Geometry func(context.Context, Target, Geometry) (Geometry, error)
 	// QueriesRepaint: the backend repaints its views when queried.
 	QueriesRepaint bool
 	Env            []string
@@ -279,19 +281,13 @@ func startRecorder(ctx context.Context, r recorderSpec, t Target, spec CaptureSp
 			c.live = &LiveCapability{Version: 1, Recording: spec.RecordingID, Segment: spec.Segment, Socket: socket}
 			c.mu.Unlock()
 		}
-		geometry := r.Geometry
-		if geometry == nil {
-			geometry = func(ctx context.Context, t Target) (Geometry, error) {
-				o, e := r.Observe(ctx, t)
-				return o.Geometry, e
-			}
-		}
-		activity := followActivity{Changes: sink.Lines}
+		activity := sink.Lines
 		if r.QueriesRepaint {
-			activity = followActivity{Changes: viewChanges(sink.View), Repaints: sink.Lines}
+			activity = viewChanges(sink.View)
 		}
-		c.startFollow(func(ctx context.Context) (Geometry, error) { return geometry(ctx, t) },
-			newFollowPace(activity, followInterval, followFallback, time.Now()))
+		c.startFollow(func(ctx context.Context) (Geometry, error) {
+			return r.Geometry(ctx, t, c.Observation().Follow.Current)
+		}, newFollowPace(activity, time.Now()))
 	}
 	return observer, err
 }
@@ -324,26 +320,27 @@ func (c *capture) startFollow(observe func(context.Context) (Geometry, error), p
 				continue
 			}
 			g, err := observe(ctx)
-			pace.queried(c.followStep(g, err, time.Now()), err != nil)
+			pace.answered(err)
+			c.followStep(g, err, time.Now())
 		}
 	}()
 }
 
-// followStep applies one re-observation and reports whether it resized.
-func (c *capture) followStep(g Geometry, err error, at time.Time) bool {
+// followStep applies one re-observation.
+func (c *capture) followStep(g Geometry, err error, at time.Time) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	f := c.observation.Follow
 	if f == nil {
-		return false
+		return
 	}
 	select {
 	case <-c.done:
-		return false
+		return
 	default:
 	}
 	if !f.consider(g, err, at) {
-		return false
+		return
 	}
 	resize := c.resize
 	if resize == nil {
@@ -351,10 +348,9 @@ func (c *capture) followStep(g Geometry, err error, at time.Time) bool {
 	}
 	if e := resize(g); e != nil {
 		f.hold(fmt.Errorf("resize recorder PTY to %dx%d: %w", g.Columns, g.Rows, e), at)
-		return false
+		return
 	}
 	f.applied(g)
-	return true
 }
 
 // setWinsize sets the PTY window size through the file's raw connection.

@@ -147,21 +147,14 @@ func (z *Zellij) query(ctx context.Context, t Target, args ...string) ([]byte, e
 // refused as ambiguous. With no client no tab is active and `watch` shows the
 // first tab: refused as well.
 func (z *Zellij) Observe(ctx context.Context, t Target) (Observation, error) {
-	o := Observation{At: time.Now().UTC(), GeometrySupport: "supported", Readiness: "unverified", Visibility: "unknown", Uncertainty: "point-in-time query; no atomic first-frame guarantee; every regular client must be on one tab, sized to the smallest client; while recording, geometry is re-observed at most every 1.5s after output and about every 30s without any; a changed size is normally followed within about 1.5s, at worst about 30s late; a later unsupported view (clients on different tabs, no client) or unsupported size keeps the last good size and is not enforced"}
+	o := Observation{At: time.Now().UTC(), GeometrySupport: "supported", Readiness: "unverified", Visibility: "unknown", Uncertainty: "point-in-time query; no atomic first-frame guarantee; every regular client must be on one tab, sized to the smallest client; while recording, geometry is re-observed about every 1.5s after a change on screen and about every 5s otherwise, and a changed size is followed up to one such interval late; a later unsupported view (clients on different tabs, no client) or unsupported size keeps the last good size and is not enforced"}
 	if e := z.validate(ctx, t); e != nil {
 		return o, e
 	}
-	clients, e := z.query(ctx, t, "list-clients")
-	if e != nil {
-		return o, e
-	}
-	ids, e := parseClients(clients)
-	if e != nil {
-		return o, e
-	}
+	ids, e := z.clients(ctx, t)
 	o.Clients = len(ids)
-	if o.Clients == 0 {
-		return o, fmt.Errorf("unsupported view: no regular client attached, so no tab is on screen")
+	if e != nil {
+		return o, e
 	}
 	tabs, e := z.query(ctx, t, "list-tabs", "--json", "--dimensions")
 	if e != nil {
@@ -172,6 +165,40 @@ func (z *Zellij) Observe(ctx context.Context, t Target) (Observation, error) {
 		return o, e
 	}
 	return o, z.validate(ctx, t)
+}
+
+// clients asks for the regular clients; a session without any is refused.
+func (z *Zellij) clients(ctx context.Context, t Target) ([]int, error) {
+	b, e := z.query(ctx, t, "list-clients")
+	if e != nil {
+		return nil, e
+	}
+	ids, e := parseClients(b)
+	if e == nil && len(ids) == 0 {
+		e = fmt.Errorf("unsupported view: no regular client attached, so no tab is on screen")
+	}
+	return ids, e
+}
+
+// geometry is Observe's geometry while recording, asked in the other order: a
+// list-tabs answer with one active tab still at the current size needs no list
+// of clients. Anything else gets Observe's checks.
+func (z *Zellij) geometry(ctx context.Context, t Target, current Geometry) (Geometry, error) {
+	if e := z.validate(ctx, t); e != nil {
+		return Geometry{}, e
+	}
+	tabs, e := z.query(ctx, t, "list-tabs", "--json", "--dimensions")
+	if e != nil {
+		return Geometry{}, e
+	}
+	if g, e := parseGeometry(tabs, nil); e == nil && g == current {
+		return g, nil
+	}
+	ids, e := z.clients(ctx, t)
+	if e != nil {
+		return Geometry{}, e
+	}
+	return parseGeometry(tabs, ids)
 }
 
 // parseClients returns the regular client IDs from a list-clients table.

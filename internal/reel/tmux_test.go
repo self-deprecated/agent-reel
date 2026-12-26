@@ -169,7 +169,7 @@ func TestTmuxGeometryIsOneQuery(t *testing.T) {
 	if e != nil {
 		t.Fatal(e)
 	}
-	g, e := x.geometry(context.Background(), target)
+	g, e := x.geometry(context.Background(), target, Geometry{})
 	if e != nil {
 		t.Fatal(e)
 	}
@@ -181,7 +181,7 @@ func TestTmuxGeometryIsOneQuery(t *testing.T) {
 		t.Fatalf("geometry %+v, Observe %+v %v", g, o.Geometry, e)
 	}
 	target.Name = "other"
-	if _, e = x.geometry(context.Background(), target); e == nil {
+	if _, e = x.geometry(context.Background(), target, Geometry{}); e == nil {
 		t.Fatal("a mismatched target was queried")
 	}
 }
