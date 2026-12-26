@@ -34,7 +34,7 @@ func TestV14RefusesV3Format(t *testing.T) {
 	if _, err = db.Exec(schemaV1SQL); err != nil {
 		t.Fatal(err)
 	}
-	if _, err = db.Exec(`PRAGMA user_version=1; INSERT INTO meta VALUES('format','agent-reel-visual/1')`); err != nil {
+	if _, err = db.Exec(`PRAGMA application_id=` + fmt.Sprint(ApplicationID) + `; PRAGMA user_version=1; INSERT INTO meta VALUES('format','agent-reel-visual/1')`); err != nil {
 		t.Fatal(err)
 	}
 	if err = db.Close(); err != nil {

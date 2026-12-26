@@ -249,6 +249,15 @@ func readJSON(path string, v any) error {
 	return json.Unmarshal(b, v)
 }
 func writeJSON(path string, v any) error {
+	if e := writeJSONUnsynced(path, v); e != nil {
+		return e
+	}
+	return syncDirectory(filepath.Dir(path))
+}
+
+// writeJSONUnsynced is writeJSON without the final directory sync: the content
+// is durable and replaced atomically, and the caller syncs the directory.
+func writeJSONUnsynced(path string, v any) error {
 	b, e := json.MarshalIndent(v, "", "  ")
 	if e != nil {
 		return e
@@ -269,10 +278,7 @@ func writeJSON(path string, v any) error {
 	if e != nil {
 		return e
 	}
-	if e = os.Rename(f.Name(), path); e != nil {
-		return e
-	}
-	return syncDirectory(filepath.Dir(path))
+	return os.Rename(f.Name(), path)
 }
 func (s *Store) save(v State) error {
 	d, e := s.dir(v.ID)
@@ -335,7 +341,9 @@ func (s *Store) create(t Target) (State, error) {
 	if e := privateDir(d); e != nil {
 		return v, e
 	}
-	if e := writeJSON(filepath.Join(d, "launch.json"), launchSpec{Target: t, Token: newID(), SealName: template}); e != nil {
+	// Saving the state syncs the directory for both files, before the target
+	// index names the recording.
+	if e := writeJSONUnsynced(filepath.Join(d, "launch.json"), launchSpec{Target: t, Token: newID(), SealName: template}); e != nil {
 		return v, e
 	}
 	if e := s.save(v); e != nil {
