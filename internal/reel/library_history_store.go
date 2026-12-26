@@ -84,6 +84,10 @@ type HistorySelection struct {
 	SourceBytes int64
 }
 
+func historySelection(token string, cutoff historyCutoff) HistorySelection {
+	return HistorySelection{Token: token, Duration: cutoff.Duration(), Windows: cutoff.WindowCount(), SourceBytes: cutoff.SourceBytes()}
+}
+
 func NewHistoryStore(tempParent string) *HistoryStore {
 	return &HistoryStore{tempParent: tempParent, cutoffs: make(map[string]historyStoredCutoff), now: time.Now}
 }
@@ -168,7 +172,7 @@ func (s *HistoryStore) pinNamed(ctx context.Context, reuse func(context.Context)
 	}
 	if reuse != nil {
 		if token, ok := reuse(ctx); ok {
-			if held, e := s.Selection(token); e == nil {
+			if held, ok := s.renew(token); ok {
 				return held, bind(held)
 			}
 		}
@@ -191,7 +195,7 @@ func (s *HistoryStore) pinNamed(ctx context.Context, reuse func(context.Context)
 			return selection, err
 		}
 		key = hex.EncodeToString(token[:])
-	} else if held, e := s.Selection(key); e == nil {
+	} else if held, ok := s.renew(key); ok {
 		return held, errors.Join(cutoff.Close(), bind(held))
 	}
 	// Make room only for a cutoff that exists and is wanted: a build that fails
@@ -219,7 +223,7 @@ func (s *HistoryStore) pinNamed(ctx context.Context, reuse func(context.Context)
 	s.uses++
 	s.cutoffs[key] = historyStoredCutoff{cutoff: cutoff, touched: s.now(), used: s.uses}
 	s.mu.Unlock()
-	selection = HistorySelection{Token: key, Duration: cutoff.Duration(), Windows: cutoff.WindowCount(), SourceBytes: cutoff.SourceBytes()}
+	selection = historySelection(key, cutoff)
 	return selection, bind(selection)
 }
 
@@ -288,7 +292,7 @@ func (s *HistoryStore) Selection(token string) (HistorySelection, error) {
 	if err != nil {
 		return HistorySelection{}, err
 	}
-	return HistorySelection{Token: token, Duration: cutoff.Duration(), Windows: cutoff.WindowCount(), SourceBytes: cutoff.SourceBytes()}, nil
+	return historySelection(token, cutoff), nil
 }
 
 // Index keeps its context-free signature for callers outside a request.
@@ -304,6 +308,22 @@ func (s *HistoryStore) IndexContext(ctx context.Context, token, prefix string) (
 		return nil, err
 	}
 	return cutoff.Index(ctx, prefix)
+}
+
+// renew returns the selection of a cutoff that is held, idle or not, and renews
+// its lease. Unlike Selection it closes nothing, so another cutoff's failure
+// never reads as this one being gone.
+func (s *HistoryStore) renew(token string) (HistorySelection, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	entry, ok := s.cutoffs[token]
+	if !ok {
+		return HistorySelection{}, false
+	}
+	s.uses++
+	entry.touched, entry.used = s.now(), s.uses
+	s.cutoffs[token] = entry
+	return historySelection(token, entry.cutoff), true
 }
 
 // holds reports, without renewing the lease, whether a token's cutoff is live.

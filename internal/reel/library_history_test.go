@@ -233,3 +233,40 @@ func TestHistoryStoreCancelsBuildingJob(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// stuckHistoryCutoff reports that closing it failed.
+type stuckHistoryCutoff struct{ fakeHistoryCutoff }
+
+func (c *stuckHistoryCutoff) Close() error {
+	return errors.Join(c.fakeHistoryCutoff.Close(), errors.New("stuck"))
+}
+
+// A held token is never written over, also when a stranger's cutoff expires and
+// fails to close while the token's is built once more.
+func TestHistoryStoreKeepsAHeldTokenWhenAnotherFailsToClose(t *testing.T) {
+	store := NewHistoryStore(t.TempDir())
+	now := time.Now()
+	store.now = func() time.Time { return now }
+	if _, err := store.pin(context.Background(), func(context.Context) (historyCutoff, error) { return &stuckHistoryCutoff{}, nil }); err != nil {
+		t.Fatal(err)
+	}
+	now = now.Add(time.Minute)
+	const token = "abababababababababababababababab"
+	first, second := &fakeHistoryCutoff{}, &fakeHistoryCutoff{}
+	named := func(c *fakeHistoryCutoff, during func()) {
+		t.Helper()
+		s, err := store.pinNamed(context.Background(), nil, func(context.Context) (historyCutoff, error) { during(); return c, nil }, func() string { return token }, nil)
+		if err != nil || s.Token != token {
+			t.Fatal(s, err)
+		}
+	}
+	named(first, func() {})
+	named(second, func() { now = now.Add(historyCutoffIdle - time.Second) })
+	if first.closed.Load() || !second.closed.Load() || store.cutoffs[token].cutoff != historyCutoff(first) {
+		t.Fatal("the held cutoff was replaced", first.closed.Load(), second.closed.Load())
+	}
+	_ = store.Close()
+	if !first.closed.Load() {
+		t.Fatal("a cutoff outlived its store")
+	}
+}

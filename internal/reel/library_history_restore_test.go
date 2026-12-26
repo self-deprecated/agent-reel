@@ -3,6 +3,8 @@ package reel
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"database/sql"
 	"errors"
 	"fmt"
 	"net/http"
@@ -17,6 +19,7 @@ import (
 
 	"github.com/self-deprecated/agent-reel/internal/fidelity"
 	"github.com/self-deprecated/agent-reel/internal/seal"
+	"github.com/self-deprecated/agent-reel/internal/visualstore"
 )
 
 // restoreFixture is one recording with three one-minute windows, sealed or
@@ -70,10 +73,18 @@ func (g *visualGUI) restart() {
 	g.h = h
 }
 
+// expireHistory lets every held cutoff's lease run out. A pin in progress ends
+// first: half an hour does not pass inside one.
 func (g *visualGUI) expireHistory() {
 	s := g.h.history.store
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	for s.building {
+		done := s.buildDone
+		s.mu.Unlock()
+		<-done
+		s.mu.Lock()
+	}
 	now := s.now().Add(historyCutoffIdle + time.Minute)
 	s.now = func() time.Time { return now }
 }
@@ -305,23 +316,78 @@ func TestHistoryRestoreIsNoStorm(t *testing.T) {
 	}
 }
 
-// Restoring ends in a render, so a dead token waits for a window permit too.
+// A render needs a window permit however its cutoff came to be: a dead one that
+// is restored starts with an empty cache, whatever the old one had cached.
 func TestHistoryRestoreTakesTheWindowPermit(t *testing.T) {
+	for _, death := range []string{"restart", "expiry", "eviction", "expiry after admission", "eviction after admission"} {
+		t.Run(death, func(t *testing.T) {
+			g := restoreFixture(t, true)
+			token := visualPinViewer(t, g, 1)
+			window := "/history/" + g.id + "/1/" + token + "/0"
+			restoreGet(t, g, window, http.StatusOK)
+			evict := func() {
+				h := g.h.history.store
+				h.mu.Lock()
+				cutoff := h.cutoffs[token].cutoff
+				delete(h.cutoffs, token)
+				h.mu.Unlock()
+				_ = cutoff.Close()
+			}
+			switch death {
+			case "restart":
+				g.restart()
+			case "expiry":
+				g.expireHistory()
+			case "eviction":
+				evict()
+			case "expiry after admission":
+				g.h.beforeRead = func(context.Context) { g.expireHistory() }
+			case "eviction after admission":
+				g.h.beforeRead = func(context.Context) { evict() }
+			}
+			var renders atomic.Int32
+			g.h.history.visual.onRender = func() { renders.Add(1) }
+			g.h.windowWait = 10 * time.Millisecond
+			for range cap(g.h.window) {
+				g.h.window <- struct{}{}
+			}
+			restoreGet(t, g, window, http.StatusServiceUnavailable)
+			// A token that is refused needs no permit to be told so.
+			restoreGet(t, g, "/history/"+g.id+"/1/"+zeroToken+"/0", http.StatusGone)
+			if renders.Load() != 0 {
+				t.Fatal("rendered without a permit")
+			}
+			g.h.beforeRead = nil
+			for range cap(g.h.window) {
+				<-g.h.window
+			}
+			restoreGet(t, g, window, http.StatusOK)
+			if renders.Load() != 1 || len(g.h.window) != 0 {
+				t.Fatalf("%d renders, %d permits still taken", renders.Load(), len(g.h.window))
+			}
+		})
+	}
+}
+
+// A cutoff that goes while its request waits for a permit is restored again.
+func TestHistoryRestoreAfterThePermitWait(t *testing.T) {
 	g := restoreFixture(t, true)
 	token := visualPinViewer(t, g, 1)
-	g.restart()
-	g.h.windowWait = 10 * time.Millisecond
 	for range cap(g.h.window) {
 		g.h.window <- struct{}{}
 	}
-	restoreGet(t, g, "/history/"+g.id+"/1/"+token+"/0", http.StatusServiceUnavailable)
-	if g.cutoffs() != 0 {
-		t.Fatal("restored without a permit")
+	g.h.windowWait = 20 * time.Second
+	done := make(chan int)
+	go func() {
+		done <- libraryRequest(g.h, "/history/"+g.id+"/1/"+token+"/0", nil).Code
+	}()
+	time.Sleep(100 * time.Millisecond)
+	g.expireHistory()
+	<-g.h.window
+	if code := <-done; code != http.StatusOK {
+		t.Fatal("answered", code)
 	}
-	for range cap(g.h.window) {
-		<-g.h.window
-	}
-	restoreGet(t, g, "/history/"+g.id+"/1/"+token+"/0", http.StatusOK)
+	<-g.h.window
 }
 
 // A recording that may have moved on is never repinned by a page load. The page
@@ -569,4 +635,113 @@ func TestHistoryBindingFollowsItsCutoff(t *testing.T) {
 			t.Error("a held cutoff has no binding")
 		}
 	}
+}
+
+// The digest names the file only if the seal is what seal.Open would accept.
+func TestSealDigestIsVerified(t *testing.T) {
+	g := restoreFixture(t, true)
+	path := filepath.Join(g.root, g.id+".areel")
+	original, e := os.ReadFile(path)
+	if e != nil {
+		t.Fatal(e)
+	}
+	fake := sha256.Sum256([]byte(`{"fake":true}`))
+	long := strings.Repeat("x", 64<<10+1)
+	sum := sha256.Sum256([]byte(long))
+	for name, change := range map[string]struct {
+		query string
+		args  []any
+		valid bool
+	}{
+		"untouched":          {query: `SELECT 1`, valid: true},
+		"matching":           {query: `UPDATE seal SET manifest = ?, digest = ?`, args: []any{`{"fake":true}`, fake[:]}, valid: true},
+		"zero digest":        {query: `UPDATE seal SET manifest = ?, digest = zeroblob(32)`, args: []any{`{"fake":true}`}},
+		"changed manifest":   {query: `UPDATE seal SET manifest = manifest || ' '`},
+		"short digest":       {query: `UPDATE seal SET digest = zeroblob(31)`},
+		"oversized digest":   {query: `UPDATE seal SET digest = zeroblob(8 << 20)`},
+		"oversized manifest": {query: `UPDATE seal SET manifest = ?, digest = ?`, args: []any{long, sum[:]}},
+		"no row":             {query: `DELETE FROM seal`},
+	} {
+		t.Run(name, func(t *testing.T) {
+			copied := filepath.Join(t.TempDir(), g.id+".areel")
+			if e := os.WriteFile(copied, original, 0600); e != nil {
+				t.Fatal(e)
+			}
+			db, e := sql.Open("sqlite", "file:"+copied)
+			if e != nil {
+				t.Fatal(e)
+			}
+			if _, e = db.Exec(change.query, change.args...); e != nil {
+				t.Fatal(e)
+			}
+			if e = db.Close(); e != nil {
+				t.Fatal(e)
+			}
+			r, e := visualstore.OpenSealed(copied)
+			if e != nil {
+				t.Fatal(e)
+			}
+			defer r.Close()
+			if digest, e := r.SealDigest(context.Background()); (e == nil) != change.valid || (digest != nil) != change.valid {
+				t.Fatalf("%x %v", digest, e)
+			}
+		})
+	}
+}
+
+// One observation describes one file, also when another takes its place in the
+// middle of it.
+func TestObserveHistoryWhileTheFileIsReplaced(t *testing.T) {
+	sealed := func(started string) (*visualGUI, string) {
+		g := newVisualGUIState(t, State{ID: strings.Repeat("e", 32), Target: fakeTarget("replaced"), Status: "stopped", Context: &RecordingContext{WorkingDirectory: started}})
+		restoreFill(t, g, "VIEW", true)
+		return g, filepath.Join(g.root, g.id+".areel")
+	}
+	g, path := sealed("/one")
+	_, other := sealed("/two")
+	pairs := map[string]string{} // digest to the directory named in the same file
+	files := []string{path, other}
+	for i, file := range files {
+		f, e := seal.Open(file)
+		if e != nil {
+			t.Fatal(e)
+		}
+		pairs[string(f.Digest)] = []string{"/one", "/two"}[i]
+		f.Close()
+		// Keep both beside the library, on its file system.
+		files[i] = filepath.Join(g.root, fmt.Sprintf(".file-%d", i))
+		if out, e := exec.Command("cp", "-a", file, files[i]).CombinedOutput(); e != nil {
+			t.Fatal(e, string(out))
+		}
+	}
+	put := func(file string) {
+		if e := errors.Join(os.Link(file, path+".next"), os.Rename(path+".next", path)); e != nil {
+			t.Error(e)
+		}
+		_ = os.Remove(path + ".next") // Left when path was this file already.
+	}
+	started := time.Now()
+	put(files[0])
+	if _, e := observeHistory(context.Background(), g.root, g.id, 1); e != nil {
+		t.Fatal(e)
+	}
+	usual := time.Since(started)
+	noticed := 0
+	for i := range 300 {
+		put(files[0])
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			time.Sleep(usual * time.Duration(i%30) / 30)
+			put(files[1])
+		}()
+		b, e := observeHistory(context.Background(), g.root, g.id, 1)
+		<-done
+		if e != nil {
+			noticed++
+		} else if want := pairs[string(b.seal)]; b.state.Context.WorkingDirectory != want {
+			t.Fatalf("the state of %s with the digest of %s", b.state.Context.WorkingDirectory, want)
+		}
+	}
+	t.Logf("%d of 300 replacements noticed", noticed)
 }

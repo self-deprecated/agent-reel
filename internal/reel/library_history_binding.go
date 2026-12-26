@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/self-deprecated/agent-reel/internal/activitystore"
 	"github.com/self-deprecated/agent-reel/internal/visualstore"
@@ -100,7 +101,8 @@ func (h *libraryHistory) unchanged(ctx context.Context, root, id string, b libra
 // observeHistory reads what a cutoff pinned now would be bound to, without
 // building one.
 func observeHistory(ctx context.Context, root, id string, segment int) (libraryHistoryBinding, error) {
-	reader, state, e := libraryVisualReader(ctx, root, id, newLibraryGuard(ctx))
+	g := newLibraryGuard(ctx)
+	reader, state, e := libraryVisualReader(ctx, root, id, g)
 	if e != nil {
 		return libraryHistoryBinding{}, e
 	}
@@ -110,7 +112,8 @@ func observeHistory(ctx context.Context, root, id string, segment int) (libraryH
 		return libraryHistoryBinding{}, e
 	}
 	activity := pinActivityIndexed(ctx, root, id, sel)
-	return libraryHistoryBinding{recording: id, segment: segment, visual: &sel, activity: activity, state: &state, seal: digest}, activity.err
+	// Each of these opened the recording by its path: it must be the same one.
+	return libraryHistoryBinding{recording: id, segment: segment, visual: &sel, activity: activity, state: &state, seal: digest}, errors.Join(activity.err, g.check())
 }
 
 // A sealed recording never changes, so its cutoff's token is derived from what
@@ -245,7 +248,7 @@ func (h *libraryHistory) pinWith(ctx context.Context, root, id string, number in
 
 // bind records what a held cutoff is bound to, or finds it when built is nil (a
 // reused cutoff). It runs under the store's build gate, where nothing evicts; a
-// cutoff that is gone all the same, because the store closed, is not bound.
+// cutoff that is gone all the same (the store closed) is not bound.
 func (h *libraryHistory) bind(token string, built *libraryHistoryBinding, key historySharedKey, share bool) (libraryHistoryBinding, error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
@@ -369,10 +372,40 @@ func historyLink(raw string, segment int, q libraryViewerQuery) string {
 	}
 	return raw
 }
+
+// errHistoryPermit is a window render that found no free permit in time.
+var errHistoryPermit = errors.New("no window permit")
+
+// admitHistory resolves a history request's token and, for a window that has to
+// be rendered, takes one of the permits that bound renders. The player fetches a
+// selected window and its neighbours together, so a render waits briefly
+// (windowWait, not the request deadline) instead of refusing at once, and then
+// answers 503 so it never holds a handler slot for long. An index and a window
+// already in the cutoff's cache take no permit. Whether the window is cached is
+// asked only of the cutoff that will serve it: a restored one starts empty.
+func (h *libraryHandler) admitHistory(ctx context.Context, route libraryRoute) (release func(), e error) {
+	release = func() {}
+	resolve := func() error { return h.history.resolve(ctx, route.id, route.number, route.token) }
+	if e = resolve(); e != nil || route.kind != "history-window" || h.history.store.windowCached(route.token, route.from) {
+		return release, e
+	}
+	wait := time.NewTimer(h.windowWait)
+	defer wait.Stop()
+	select {
+	case h.window <- struct{}{}:
+		// The cutoff may be gone after the wait.
+		return func() { <-h.window }, resolve()
+	case <-wait.C:
+	case <-ctx.Done():
+	}
+	return release, errHistoryPermit
+}
 func (h *libraryHandler) serveHistory(ctx context.Context, w http.ResponseWriter, r *http.Request, route libraryRoute) {
-	if e := h.history.resolve(ctx, route.id, route.number, route.token); e != nil {
+	release, e := h.admitHistory(ctx, route)
+	defer release()
+	if e != nil {
 		status := http.StatusGone
-		if errors.Is(e, ErrHistoryBusy) {
+		if errors.Is(e, ErrHistoryBusy) || errors.Is(e, errHistoryPermit) {
 			status = http.StatusServiceUnavailable
 		}
 		libraryError(w, status)
@@ -380,7 +413,6 @@ func (h *libraryHandler) serveHistory(ctx context.Context, w http.ResponseWriter
 	}
 	prefix := fmt.Sprintf("/history/%s/%d/%s/", route.id, route.number, route.token)
 	var raw []byte
-	var e error
 	if route.kind == "history-index" {
 		raw, e = h.history.store.IndexContext(ctx, route.token, prefix)
 	} else {
