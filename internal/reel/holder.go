@@ -900,6 +900,17 @@ func ensureKeeps(v State) bool {
 	return v.ID != "" && (v.Suppressed || v.Status == "recording" || v.Status == "stopped")
 }
 
+// finished reports whether an explicit start may supersede v: it stopped, or it
+// was interrupted and recover, which first proves its processes absent, has
+// sealed it since.
+func (s *Store) finished(v State) bool {
+	if v.Status == "stopped" {
+		return true
+	}
+	loc, e := s.locate(v.ID)
+	return e == nil && loc.Kind == "sealed"
+}
+
 func (s *Store) Control(ctx context.Context, t Target, command, self, binding string) (State, error) {
 	// Final sealed reads have no writer to serialize with. In particular,
 	// status/ensure must not create the library lock beside an immutable file.
@@ -943,7 +954,7 @@ func (s *Store) Control(ctx context.Context, t Target, command, self, binding st
 				return e
 			}
 		}
-		if v.ID != "" && !(v.Status == "stopped" && (command == "start" || command == "resume")) {
+		if v.ID != "" && !((command == "start" || command == "resume") && s.finished(v)) {
 			result, e = s.controlExisting(v, command)
 			return e
 		}
