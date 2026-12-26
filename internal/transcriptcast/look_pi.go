@@ -52,18 +52,10 @@ func (l *piLook) welcome(th *thread, w int) []line {
 	}
 }
 
-func (l *piLook) units(es []*entry) []unit {
-	var out []unit
-	for _, e := range es {
-		if e.end != nil || (e.item != nil && e.item.Kind == transcript.KindAssistant && strings.TrimSpace(clean(e.item.Text)) == "") {
-			continue
-		}
-		if e.item != nil && e.item.Kind == transcript.KindReasoning && l.s.Show.Reasoning == "hidden" {
-			continue
-		}
-		out = append(out, unit{e: e})
-	}
-	return out
+func (l *piLook) folds(*transcript.Item) bool { return false }
+
+func (l *piLook) hides(e *entry) bool {
+	return e.end != nil || e.blank || e.reasoning() && l.s.Show.Reasoning == "hidden"
 }
 
 // box is Pi's tool box: a spacer, then padded rows on a background coloured
@@ -273,7 +265,7 @@ func (l *piLook) chrome(th *thread, now time.Time, w int) []line {
 	if th.s.Branch != "" {
 		pwd += " (" + th.s.Branch + ")"
 	}
-	t := th.totals()
+	t := th.sum
 	var stats []string
 	for _, p := range []struct {
 		prefix string

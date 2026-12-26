@@ -15,7 +15,7 @@ import (
 	"fmt"
 	"io"
 	"math"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -26,8 +26,10 @@ import (
 // look is one built-in style's drawing.
 type look interface {
 	welcome(th *thread, w int) []line
-	// units groups the visible entries into what is drawn as one block.
-	units(es []*entry) []unit
+	// folds reports whether a tool call is drawn as one block with its
+	// neighbours; hides, whether an entry neither shows nor splits such a block.
+	folds(it *transcript.Item) bool
+	hides(e *entry) bool
 	// block draws a unit; nil hides it. Every block ends with its own spacing.
 	block(u unit, now time.Time, w int, th *thread) []line
 	// chrome is everything below the transcript: status, input, footer.
@@ -53,7 +55,8 @@ func (u unit) running() bool {
 }
 
 // key identifies a unit's content: items are replaced, never mutated, when
-// they change, so their pointers do.
+// they change, so their pointers do. A group goes by its oldest item, and is
+// the same while all its items are.
 func (u unit) key() any {
 	if u.e != nil {
 		if u.e.item != nil {
@@ -61,11 +64,14 @@ func (u unit) key() any {
 		}
 		return u.e.end
 	}
-	var b strings.Builder
-	for _, it := range u.group {
-		fmt.Fprintf(&b, "%p,", it)
-	}
-	return b.String()
+	return u.group[0]
+}
+
+// drawn is a finished unit's lines. Holding the group's items also keeps their
+// addresses from being used again.
+type drawn struct {
+	group []*transcript.Item
+	lines []line
 }
 
 type styleDef struct {
@@ -150,7 +156,7 @@ type engine struct {
 	th    *thread
 	scr   []string
 	cast  *castWriter
-	cache map[any][]line
+	cache map[any]drawn
 	start time.Time     // the first event: footage time 0
 	prev  time.Time     // the last event drawn
 	shift time.Duration // downtime cut so far
@@ -161,7 +167,7 @@ func newEngine(w io.Writer, s Settings, title string, first []transcript.Event) 
 		return nil, e
 	}
 	def := styles[s.Base]
-	en := &engine{s: s, lk: def.build(s), th: newThread(), scr: make([]string, s.Size.Rows), cache: map[any][]line{}}
+	en := &engine{s: s, lk: def.build(s), th: newThread(), scr: make([]string, s.Size.Rows), cache: map[any]drawn{}}
 	// Some facts arrive after the first frame (T3 records the worktree just
 	// after a thread starts); offline they can be shown from the start.
 	for _, ev := range first {
@@ -219,27 +225,33 @@ func (en *engine) step(at time.Time, group []transcript.Event) {
 		head = min(400*time.Millisecond, limit/2)
 		keep = limit - head
 	}
-	times := map[time.Time]bool{}
+	var beats []beat
 	if tm.Tick > 0 && th.busy() {
-		for t := en.prev.Add(secs(tm.Tick)); t.Before(at); t = t.Add(secs(tm.Tick)) {
-			times[t] = true
-		}
+		beats = append(beats, beat{en.prev.Add(secs(tm.Tick)), secs(tm.Tick)})
 	}
 	anims := en.animations(group, gap, keep)
 	for _, a := range anims {
-		for t := a.start; t.Before(at); t = t.Add(secs(1 / an.FPS)) {
-			times[t] = true
+		beats = append(beats, beat{a.start, secs(1 / an.FPS)})
+	}
+	for {
+		t := at
+		for _, b := range beats {
+			if b.next.Before(t) {
+				t = b.next
+			}
 		}
-	}
-	order := make([]time.Time, 0, len(times))
-	for t := range times {
-		order = append(order, t)
-	}
-	sort.Slice(order, func(i, j int) bool { return order[i].Before(order[j]) })
-	for _, t := range order {
-		inTail := t.After(at.Add(-keep)) || t.Equal(at.Add(-keep))
+		if !t.Before(at) {
+			break
+		}
+		inTail := !t.Before(at.Add(-keep))
 		if drop > 0 && t.After(en.prev.Add(head)) && !inTail {
-			continue // the cut middle of a long gap
+			for i := range beats {
+				beats[i].skipTo(at.Add(-keep)) // over the cut middle of a long gap
+			}
+			continue
+		}
+		for i := range beats {
+			beats[i].skipTo(t.Add(1))
 		}
 		th.typing, th.stream = nil, nil
 		for _, a := range anims {
@@ -275,6 +287,22 @@ func (en *engine) step(at time.Time, group []transcript.Event) {
 	}
 	th.markers = th.markers[:0]
 	en.prev = at
+}
+
+// beat is a run of evenly spaced redraws.
+type beat struct {
+	next  time.Time
+	every time.Duration
+}
+
+// skipTo moves on to the first redraw at or after t.
+func (b *beat) skipTo(t time.Time) {
+	if d := t.Sub(b.next); d > 0 {
+		b.next = b.next.Add(d / b.every * b.every)
+		if b.next.Before(t) {
+			b.next = b.next.Add(b.every)
+		}
+	}
 }
 
 type animation struct {
@@ -340,24 +368,26 @@ func (en *engine) emit(t time.Time, dropped time.Duration) {
 }
 
 // frame lays the transcript out inline: the newest blocks that fit, then the
-// look's chrome directly below them.
+// look's chrome directly below them. Older blocks are not looked at, so a
+// frame costs the same however long the transcript is.
 func (en *engine) frame(now time.Time) []string {
 	W, H := en.s.Size.Cols, en.s.Size.Rows
 	chrome := en.lk.chrome(en.th, now, W)
 	room := H - len(chrome)
 	var body []line
-	units := en.lk.units(en.th.visible())
-	for i := len(units) - 1; i >= 0 && len(body) < room; i-- {
-		u := units[i]
+	for u := range en.th.units(en.lk) {
+		if len(body) >= room {
+			break
+		}
 		live := u.running() || (u.e != nil && u.e.item == en.th.stream && u.e.item != nil)
-		lines, ok := en.cache[u.key()]
-		if live || !ok {
-			lines = en.lk.block(u, now, W, en.th)
+		d, ok := en.cache[u.key()]
+		if live || !ok || !slices.Equal(d.group, u.group) {
+			d = drawn{u.group, en.lk.block(u, now, W, en.th)}
 			if !live {
-				en.cache[u.key()] = lines
+				en.cache[u.key()] = d
 			}
 		}
-		body = append(append([]line{}, lines...), body...)
+		body = append(append([]line{}, d.lines...), body...)
 	}
 	if en.s.Show.Welcome && len(body) < room {
 		body = append(en.lk.welcome(en.th, W), body...)
