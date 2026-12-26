@@ -256,6 +256,12 @@ func (c *libraryCatalogCache) Page(ctx context.Context, after string, limit int)
 	}
 	observed, err := c.cache.get(ctx, libraryCatalogKey{after, limit}, func(work context.Context) ([]byte, int, error) {
 		page, err := c.list(work, c.root, after, limit)
+		if errors.Is(err, errActivityListChanged) {
+			// A recording started, changed state, was sealed or was deleted during
+			// the scan. Scan once more, for the new state; a second change is
+			// refused.
+			page, err = c.list(work, c.root, after, limit)
+		}
 		if err != nil {
 			return nil, 0, err
 		}
