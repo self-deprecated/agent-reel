@@ -1,6 +1,7 @@
 package transcriptcast
 
 import (
+	"slices"
 	"sort"
 	"time"
 
@@ -32,7 +33,9 @@ type thread struct {
 	runStarted time.Time
 	runs       int
 	usage      map[string]transcript.Usage
+	sum        totals // of usage
 	runTurns   map[string]bool
+	runOutput  int64 // tokens of runTurns
 	thinking   bool
 	thought    time.Duration
 	markers    []string
@@ -55,7 +58,7 @@ func (t *thread) apply(ev transcript.Event) {
 		next := ev.Run.Status
 		if next == transcript.RunRunning && prev != transcript.RunRunning {
 			t.runStarted, t.runs = ev.At, t.runs+1
-			t.runTurns, t.thinking, t.thought = map[string]bool{}, false, 0
+			t.runTurns, t.runOutput, t.thinking, t.thought = map[string]bool{}, 0, false, 0
 		}
 		if prev == transcript.RunRunning && next != transcript.RunRunning {
 			t.markers = append(t.markers, "Agent")
@@ -66,9 +69,17 @@ func (t *thread) apply(ev transcript.Event) {
 		}
 		t.run = next
 	case ev.Usage != nil:
-		t.usage[ev.Usage.Turn] = *ev.Usage
-		if t.busy() {
-			t.runTurns[ev.Usage.Turn] = true
+		u, old := *ev.Usage, t.usage[ev.Usage.Turn]
+		t.usage[u.Turn] = u
+		t.sum.in += u.Input - old.Input
+		t.sum.out += u.Output - old.Output
+		t.sum.read += u.CacheRead - old.CacheRead
+		t.sum.write += u.CacheWrite - old.CacheWrite
+		if t.runTurns[u.Turn] {
+			t.runOutput += u.Output - old.Output
+		} else if t.busy() {
+			t.runTurns[u.Turn] = true
+			t.runOutput += u.Output
 		}
 	case ev.Item != nil:
 		it := *ev.Item
@@ -92,52 +103,28 @@ func (t *thread) apply(ev transcript.Event) {
 
 func (t *thread) put(id string, e *entry) {
 	t.entries[id] = e
+	t.sorted = t.sorted && (len(t.list) == 0 || t.list[len(t.list)-1].order <= e.order)
 	t.list = append(t.list, e)
-	t.sorted = false
 	t.maxOrder = max(t.maxOrder, e.order)
 }
 
-// visible is the transcript in display order, with a streaming reply in place.
-func (t *thread) visible() []*entry {
+// newest is the last n entries or so in display order, with a streaming reply
+// in place, and whether that is the whole transcript.
+func (t *thread) newest(n int) ([]*entry, bool) {
 	if !t.sorted {
 		sort.SliceStable(t.list, func(i, j int) bool { return t.list[i].order < t.list[j].order })
 		t.sorted = true
 	}
-	if t.stream == nil {
-		return t.list
-	}
-	out := make([]*entry, 0, len(t.list)+1)
-	placed := false
-	for _, e := range t.list {
-		if !placed && e.order > float64(t.stream.Seq) {
-			out = append(out, &entry{item: t.stream, order: float64(t.stream.Seq)})
-			placed = true
+	from := max(len(t.list)-n, 0)
+	es := t.list[from:]
+	if t.stream != nil {
+		e := &entry{item: t.stream, order: float64(t.stream.Seq)}
+		i := sort.Search(len(t.list), func(i int) bool { return t.list[i].order > e.order })
+		if i >= from {
+			es = slices.Insert(slices.Clone(es), i-from, e)
 		}
-		out = append(out, e)
 	}
-	if !placed {
-		out = append(out, &entry{item: t.stream, order: float64(t.stream.Seq)})
-	}
-	return out
+	return es, from == 0
 }
 
 type totals struct{ in, out, read, write int64 }
-
-func (t *thread) totals() totals {
-	var s totals
-	for _, u := range t.usage {
-		s.in += u.Input
-		s.out += u.Output
-		s.read += u.CacheRead
-		s.write += u.CacheWrite
-	}
-	return s
-}
-
-func (t *thread) runOutput() int64 {
-	var n int64
-	for id := range t.runTurns {
-		n += t.usage[id].Output
-	}
-	return n
-}

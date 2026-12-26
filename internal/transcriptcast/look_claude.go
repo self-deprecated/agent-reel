@@ -397,7 +397,7 @@ func (l *claudeLook) status(th *thread, now time.Time) line {
 		segs = append(segs, seg{string(r), style})
 	}
 	info := []string{clock(now.Sub(th.runStarted))}
-	if n := th.runOutput(); n > 0 {
+	if n := th.runOutput; n > 0 {
 		info = append(info, "↓ "+tokens(n)+" tokens")
 	}
 	segs = append(segs, seg{" (" + strings.Join(info, " · "), k.fg("inactive")})
