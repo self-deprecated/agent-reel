@@ -126,3 +126,33 @@ func TestOnlySettledImportsFinishByThemselves(t *testing.T) {
 		t.Error("an import with a running capture counts as finished")
 	}
 }
+
+// A failed import says what is wrong with the source, before and after the
+// first output.
+func TestFailedImportSaysWhy(t *testing.T) {
+	lib := importLibrary(t)
+	store, e := OpenStore(lib)
+	if e != nil {
+		t.Fatal(e)
+	}
+	t.Cleanup(func() { stopHolders(store) })
+	for want, body := range map[string]string{
+		"asciicast line 3: not an event":    goodCast + "broken\n",
+		"asciicast line 5003: not an event": longCast(5000) + "broken\n",
+	} {
+		cast := filepath.Join(t.TempDir(), "demo.cast")
+		writeCast(t, cast, body)
+		if _, e := importReturns(t, cast, "--library", lib); e == nil || !strings.Contains(e.Error(), want) {
+			t.Errorf("%v, want %q", e, want)
+		}
+		said := false
+		d, _ := os.ReadDir(filepath.Join(lib, "recordings"))
+		for _, r := range d {
+			v, e := store.read(r.Name())
+			said = said || e == nil && v.Status == "interrupted" && strings.Contains(v.Error, want)
+		}
+		if !said {
+			t.Errorf("no recording says %q", want)
+		}
+	}
+}

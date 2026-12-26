@@ -3,6 +3,7 @@
 package reel
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -68,6 +69,7 @@ func (b *Import) Start(ctx context.Context, t Target, spec CaptureSpec) (Observe
 	sink.Start(fifo.Reader)
 	cmd := exec.Command(b.Self, "_import-feed", dir)
 	cmd.Env = importEnv()
+	cmd.Stderr, cmd.WaitDelay = new(bytes.Buffer), time.Second // startOwnedCapture adds it to the error
 	return startVisualCapture(ctx, cmd, sink, fifo, Observation{Geometry: Geometry{Columns: is.Cols, Rows: is.Rows}, GeometrySupport: "fixed", Readiness: "unverified", Visibility: "unknown"}, dir)
 }
 

@@ -462,6 +462,10 @@ func startOwnedCapture(ctx context.Context, cmd *exec.Cmd, sink captureSink, fif
 	}()
 	go func() {
 		err := cmd.Wait()
+		if said, ok := cmd.Stderr.(*bytes.Buffer); ok && err != nil && said.Len() > 0 {
+			reason, _, _ := strings.Cut(said.String(), "\n") // its first line; the recorder's own follows
+			err = fmt.Errorf("%.500s: %w", strings.TrimPrefix(reason, "areel: "), err)
+		}
 		fifo.ProducerDone()
 		_ = master.Close()
 		<-drainDone
