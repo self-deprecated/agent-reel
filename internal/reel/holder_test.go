@@ -1,10 +1,14 @@
 package reel
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"net"
+	"os"
 	"path/filepath"
+	"runtime"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -27,9 +31,16 @@ type stopOutcomeObserver struct {
 	completeOnStop bool
 	stopCalls      atomic.Int32
 	errCalls       atomic.Int32
+	failure        atomic.Pointer[error] // reported before the observer is done
 }
 
-func (o *stopOutcomeObserver) Err() error { o.errCalls.Add(1); return o.fakeObserver.Err() }
+func (o *stopOutcomeObserver) Err() error {
+	o.errCalls.Add(1)
+	if e := o.failure.Load(); e != nil {
+		return *e
+	}
+	return o.fakeObserver.Err()
+}
 
 func (o *stopOutcomeObserver) Stop(context.Context) error {
 	o.stopCalls.Add(1)
@@ -101,6 +112,13 @@ func expectHolderExit(t *testing.T, finished <-chan error) {
 		if err != nil {
 			t.Fatal("holder returned error", err)
 		}
+		// The goroutine may still be on its way out for an instant.
+		stacks := make([]byte, 1<<20)
+		for deadline := time.Now().Add(3 * time.Second); bytes.Contains(stacks[:runtime.Stack(stacks, true)], []byte("acceptControl")); time.Sleep(time.Millisecond) {
+			if time.Now().After(deadline) {
+				t.Fatalf("holder left its accept goroutine:\n%s", stacks)
+			}
+		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("holder stranded after one explicit stop")
 	}
@@ -114,6 +132,30 @@ func expectHolderListening(t *testing.T, dir string, finished <-chan error) {
 	}
 	if _, err := call(dir, "status"); err != nil {
 		t.Fatal("holder no longer accepts status", err)
+	}
+}
+
+// expectHolderAsleep waits for the test's one holder to reach its select and
+// requires it to stay there, whichever channel could keep waking it. Its health
+// tick must be out of reach.
+func expectHolderAsleep(t *testing.T) {
+	t.Helper()
+	stacks := make([]byte, 1<<20)
+	deadline := time.Now().Add(3 * time.Second)
+	for asleep := 0; asleep < 50; time.Sleep(time.Millisecond) {
+		holder := ""
+		for stack := range strings.SplitSeq(string(stacks[:runtime.Stack(stacks, true)]), "\n\n") {
+			if strings.Contains(stack, ".holdWithActivity(") {
+				holder = stack
+			}
+		}
+		state, _, _ := strings.Cut(holder, "\n")
+		switch {
+		case strings.Contains(state, "[select"):
+			asleep++
+		case asleep > 0 || time.Now().After(deadline):
+			t.Fatalf("holder is awake with nothing to do, or gone:\n%s", holder)
+		}
 	}
 }
 func expectInterruptedEvidence(t *testing.T, state State, wantError string, ended bool) {
@@ -248,12 +290,8 @@ func TestHolderWakesOnObserverEndWithoutHealthTick(t *testing.T) {
 			}
 			time.Sleep(5 * time.Millisecond)
 		}
-		// The released observer's closed Done must not keep the loop awake.
-		calls := observer.errCalls.Load()
-		time.Sleep(50 * time.Millisecond)
-		if n := observer.errCalls.Load(); n != calls {
-			t.Fatalf("released observer read %d more times", n-calls)
-		}
+		// The observer's closed Done must not keep the loop awake.
+		expectHolderAsleep(t)
 		if _, err := call(dir, "stop"); err == nil {
 			t.Fatal("interrupted stop fabricated success")
 		}
@@ -268,6 +306,40 @@ func TestHolderWakesOnObserverEndWithoutHealthTick(t *testing.T) {
 		observer.complete()
 		expectHolderExit(t, finished)
 	})
+}
+
+// A state that cannot be written neither keeps the holder awake nor is lost: the
+// next look writes it. Here the looks are commands, the tick is out of reach.
+func TestHolderSleepsWhileStateCannotBeWritten(t *testing.T) {
+	setHolderHealth(t, time.Hour)
+	observer := &stopOutcomeObserver{fakeObserver: &fakeObserver{done: make(chan struct{})}, completeOnStop: true}
+	store, state, dir, finished := startTestHolder(t, observer)
+	path, saved := filepath.Join(dir, "state.json"), filepath.Join(dir, "state.saved.json")
+	// A directory in its place: the holder's rename fails.
+	if err := errors.Join(os.Rename(path, saved), os.Mkdir(path, 0700)); err != nil {
+		t.Fatal(err)
+	}
+	failure := errors.New("capture failed while its observer runs")
+	observer.failure.Store(&failure)
+	if _, err := call(dir, "status"); err == nil || !strings.Contains(err.Error(), "state persistence failed") {
+		t.Fatalf("failed state write hidden: %v", err)
+	}
+	expectHolderAsleep(t)
+	if err := errors.Join(os.Remove(path), os.Rename(saved, path)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := call(dir, "status"); err != nil {
+		t.Fatal("state write not retried", err)
+	}
+	stored, err := store.read(state.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	expectInterruptedEvidence(t, stored, failure.Error(), false)
+	if _, err = call(dir, "stop"); err == nil {
+		t.Fatal("failed capture stopped cleanly")
+	}
+	expectHolderExit(t, finished)
 }
 
 // An idle holder reads its observer once per health tick, not more. Load can
