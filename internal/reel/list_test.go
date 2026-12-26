@@ -101,8 +101,10 @@ func listSecretState(t *testing.T, store *Store, target Target, status string) S
 // so a probe that leaves bytes at zero can never reach any holder's command
 // path, whatever commands that holder knows.
 type listSocket struct {
-	connections atomic.Int64
-	bytes       atomic.Int64
+	path string
+	// Read them through settled: the endpoint counts after a dial returned.
+	connections, drained, bytes atomic.Int64
+	barriers                    int64
 }
 
 func listFakeSocket(t *testing.T, dir string) *listSocket {
@@ -112,7 +114,7 @@ func listFakeSocket(t *testing.T, dir string) *listSocket {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = ln.Close() })
-	fake := &listSocket{}
+	fake := &listSocket{path: ln.Addr().String()}
 	go func() {
 		for {
 			conn, e := ln.Accept()
@@ -125,10 +127,41 @@ func listFakeSocket(t *testing.T, dir string) *listSocket {
 				_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
 				n, _ := io.Copy(io.Discard, conn)
 				fake.bytes.Add(n)
+				fake.drained.Add(1)
 			}()
 		}
 	}()
 	return fake
+}
+
+// settled returns the connections dialed before the call and the bytes they
+// sent. A connection is accepted in dial order, so once the endpoint has served
+// a dial of its own, every earlier one is counted; then it waits until all of
+// them are drained. Neither a late count nor a late byte can be missed.
+func (s *listSocket) settled(t *testing.T) (connections, bytes int64) {
+	t.Helper()
+	const limit = 30 * time.Second
+	conn, err := net.DialTimeout("unix", s.path, limit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	s.barriers++
+	if err = conn.SetDeadline(time.Now().Add(limit)); err != nil {
+		t.Fatal(err)
+	}
+	if err = conn.(*net.UnixConn).CloseWrite(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = io.Copy(io.Discard, conn); err != nil {
+		t.Fatal("fake socket did not serve the barrier: ", err)
+	}
+	for deadline := time.Now().Add(limit); s.drained.Load() < s.connections.Load(); time.Sleep(time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("a connection to the fake socket was never closed")
+		}
+	}
+	return s.connections.Load() - s.barriers, s.bytes.Load()
 }
 
 // listStaleSocket leaves the socket file of a holder that is gone: bound once,
@@ -287,12 +320,8 @@ func TestListProjectsCurrentRecordingsWithoutControl(t *testing.T) {
 		}
 	}
 	// Two listings, one bounded connect each, not one byte sent.
-	deadline := time.Now().Add(2 * time.Second)
-	for socket.connections.Load() < 2 && time.Now().Before(deadline) {
-		time.Sleep(5 * time.Millisecond)
-	}
-	if socket.connections.Load() != 2 || socket.bytes.Load() != 0 {
-		t.Fatalf("listing sent %d bytes over %d connections", socket.bytes.Load(), socket.connections.Load())
+	if connections, sent := socket.settled(t); connections != 2 || sent != 0 {
+		t.Fatalf("listing sent %d bytes over %d connections", sent, connections)
 	}
 	// The listing controlled nothing: holders keep listening, observers untouched.
 	for _, dir := range []string{activeDir, pausedDir, interruptedDir} {
@@ -326,19 +355,15 @@ func TestListProbeIsConnectOnly(t *testing.T) {
 			t.Fatalf("probe %d: %q", i, health)
 		}
 	}
-	deadline := time.Now().Add(2 * time.Second)
-	for socket.connections.Load() != 3 && time.Now().Before(deadline) {
-		time.Sleep(5 * time.Millisecond)
-	}
-	if socket.connections.Load() != 3 || socket.bytes.Load() != 0 {
-		t.Fatalf("probes sent %d bytes over %d connections", socket.bytes.Load(), socket.connections.Load())
+	if connections, sent := socket.settled(t); connections != 3 || sent != 0 {
+		t.Fatalf("probes sent %d bytes over %d connections", sent, connections)
 	}
 	expired, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
 	defer cancel()
 	if health := probeHolder(expired, dir, time.Second); health != "timeout" {
 		t.Fatalf("expired probe %q", health)
 	}
-	if socket.connections.Load() != 3 {
+	if connections, _ := socket.settled(t); connections != 3 {
 		t.Fatal("expired probe still dialed")
 	}
 	if !reflect.DeepEqual(before, activityTree(t, store.Root)) {
@@ -367,7 +392,7 @@ func TestListProbeIsConnectOnly(t *testing.T) {
 			t.Fatalf("%s row %+v", instance, row)
 		}
 	}
-	if socket.bytes.Load() != 0 {
+	if _, sent := socket.settled(t); sent != 0 {
 		t.Fatal("listing sent bytes")
 	}
 }
@@ -526,7 +551,7 @@ func TestListPagingBoundsAndExplicitLibrary(t *testing.T) {
 		if page.HolderChecks != "truncated" || row.Holder != "not-checked" || row.Status != "recording" || row.StatusSource != "persisted" {
 			t.Fatalf("exhausted probe budget misreported %+v %+v", page, row)
 		}
-		if socket.connections.Load() != 0 {
+		if connections, _ := socket.settled(t); connections != 0 {
 			t.Fatal("exhausted probe budget still dialed")
 		}
 	})

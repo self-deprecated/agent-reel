@@ -359,8 +359,8 @@ func TestFeedInitialSnapshotProjectsHealthWithoutControl(t *testing.T) {
 	if !reflect.DeepEqual(before, activityTree(t, store.Root)) {
 		t.Fatal("feed modified the library")
 	}
-	if socket.bytes.Load() != 0 || socket.connections.Load() < 3 {
-		t.Fatalf("feed sent %d bytes over %d connections", socket.bytes.Load(), socket.connections.Load())
+	if connections, sent := socket.settled(t); connections < 3 || sent != 0 {
+		t.Fatalf("feed sent %d bytes over %d connections", sent, connections)
 	}
 	for _, dir := range []string{activeDir, pausedDir} {
 		if _, e := call(dir, "status"); e != nil {
@@ -879,7 +879,7 @@ func TestFeedOnceWritesSnapshotAndPrintsIt(t *testing.T) {
 	if !reflect.DeepEqual(before, activityTree(t, store.Root)) {
 		t.Fatal("once modified the library")
 	}
-	if socket.bytes.Load() != 0 {
+	if _, sent := socket.settled(t); sent != 0 {
 		t.Fatal("once sent bytes to the holder socket")
 	}
 	if _, e := os.Lstat(filepath.Join(runtime, feedSocketName)); !errors.Is(e, os.ErrNotExist) {
@@ -1260,8 +1260,8 @@ func TestFeedIdleCacheHitsAndInvalidation(t *testing.T) {
 		t.Fatalf("after idle refreshes: misses=%d hits=%d linkMisses=%d linkHits=%d",
 			s.cache.misses.Load(), s.cache.hits.Load(), s.cache.linkMisses.Load(), s.cache.linkHits.Load())
 	}
-	if liveSock.connections.Load() < 6 || liveSock.bytes.Load() != 0 {
-		t.Fatalf("live holder probe skipped or sent bytes: conns=%d bytes=%d", liveSock.connections.Load(), liveSock.bytes.Load())
+	if connections, sent := liveSock.settled(t); connections != 6 || sent != 0 {
+		t.Fatalf("live holder probe skipped or sent bytes: conns=%d bytes=%d", connections, sent)
 	}
 	if v, _ := feedFile(t, runtime); v.ObservedAt == nil || !v.ObservedAt.Equal(clock.now()) || v.Sequence != 1 {
 		t.Fatalf("snapshot after idle hits: %+v", v)
