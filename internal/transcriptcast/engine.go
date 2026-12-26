@@ -68,6 +68,13 @@ func (u unit) key() any {
 	return b.String()
 }
 
+// drawn is a finished unit's lines. It keeps the items of a group, whose key is
+// only text: a new item could otherwise get the address of a collected one.
+type drawn struct {
+	lines []line
+	group []*transcript.Item
+}
+
 type styleDef struct {
 	reasoning  string
 	toolOutput int
@@ -150,7 +157,7 @@ type engine struct {
 	th    *thread
 	scr   []string
 	cast  *castWriter
-	cache map[any][]line
+	cache map[any]drawn
 	start time.Time     // the first event: footage time 0
 	prev  time.Time     // the last event drawn
 	shift time.Duration // downtime cut so far
@@ -161,7 +168,7 @@ func newEngine(w io.Writer, s Settings, title string, first []transcript.Event) 
 		return nil, e
 	}
 	def := styles[s.Base]
-	en := &engine{s: s, lk: def.build(s), th: newThread(), scr: make([]string, s.Size.Rows), cache: map[any][]line{}}
+	en := &engine{s: s, lk: def.build(s), th: newThread(), scr: make([]string, s.Size.Rows), cache: map[any]drawn{}}
 	// Some facts arrive after the first frame (T3 records the worktree just
 	// after a thread starts); offline they can be shown from the start.
 	for _, ev := range first {
@@ -350,14 +357,14 @@ func (en *engine) frame(now time.Time) []string {
 	for i := len(units) - 1; i >= 0 && len(body) < room; i-- {
 		u := units[i]
 		live := u.running() || (u.e != nil && u.e.item == en.th.stream && u.e.item != nil)
-		lines, ok := en.cache[u.key()]
+		d, ok := en.cache[u.key()]
 		if live || !ok {
-			lines = en.lk.block(u, now, W, en.th)
+			d = drawn{en.lk.block(u, now, W, en.th), u.group}
 			if !live {
-				en.cache[u.key()] = lines
+				en.cache[u.key()] = d
 			}
 		}
-		body = append(append([]line{}, lines...), body...)
+		body = append(append([]line{}, d.lines...), body...)
 	}
 	if en.s.Show.Welcome && len(body) < room {
 		body = append(en.lk.welcome(en.th, W), body...)
