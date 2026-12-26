@@ -278,7 +278,8 @@ type importResult struct {
 }
 
 // waitImport waits for the renderer to write the whole source, stops the
-// recording and waits for it to be sealed.
+// recording and waits for it to be sealed. A recording that ends before that was
+// stopped from elsewhere.
 func waitImport(store *Store, id string) (State, error) {
 	dir, e := store.dir(id)
 	if e != nil {
@@ -293,11 +294,15 @@ func waitImport(store *Store, id string) (State, error) {
 		return v, nil
 	}
 	for {
+		v, e := failed() // before the mark, which goes when the recording is sealed
 		if _, e := os.Stat(drained); e == nil {
 			break
 		}
-		if v, e := failed(); e != nil {
+		if e != nil {
 			return v, e
+		}
+		if v.Status != "recording" && v.Status != "" {
+			return v, fmt.Errorf("import %s was stopped from elsewhere (%s) and may be incomplete", shortID(id), v.Status)
 		}
 		time.Sleep(100 * time.Millisecond)
 	}
