@@ -204,11 +204,57 @@ func TestHookPluginWrapper(t *testing.T) {
 	}
 	for _, dir := range []string{empty, stale} {
 		cmd := exec.Command("/bin/sh", abs, "claude")
-		cmd.Env = []string{"PATH=" + dir}
+		cmd.Env = []string{"PATH=" + dir, "ZELLIJ_SESSION_NAME=work"}
 		cmd.Stdin = strings.NewReader(`{"hook_event_name":"Stop","session_id":"x"}`)
 		out, e := cmd.CombinedOutput()
 		if e != nil || len(out) != 0 {
 			t.Errorf("wrapper with PATH=%s: err %v, output %q; want exit 0 and no output", dir, e, out)
+		}
+	}
+}
+
+// The wrapper starts areel exactly when areel could do more than answer
+// no-caller-terminal, or when a log wants that answer, and always reads the
+// whole event.
+func TestHookPluginWrapperOutsideMultiplexer(t *testing.T) {
+	t.Parallel()
+	if _, e := os.Stat("/bin/sh"); e != nil {
+		t.Skipf("no /bin/sh to run the wrapper: %v", e)
+	}
+	wrapper, e := filepath.Abs(filepath.Join(hookPluginDir, "bin", "areel-hook"))
+	if e != nil {
+		t.Fatal(e)
+	}
+	bin := t.TempDir()
+	if e := os.WriteFile(filepath.Join(bin, "areel"), []byte("#!/bin/sh\ncat >\"$RAN\"\n"), 0o755); e != nil {
+		t.Fatal(e)
+	}
+	event := `{"hook_event_name":"Stop","session_id":"x","pad":"` + strings.Repeat("p", 1<<20) + `"}`
+	for _, env := range []map[string]string{
+		{},
+		{"ZELLIJ_SESSION_NAME": "", "TMUX": ""},
+		{"TMUX_PANE": "%1"},
+		{"ZELLIJ_PANE_ID": "0"},
+		{"ZELLIJ_SESSION_NAME": "work"},
+		{"TMUX": "/tmp/tmux-1000/default,1,0"},
+		{"AREEL_HOOK_LOG": "/tmp/hook.log"},
+	} {
+		reply := activityTargetWithin(&settings{}, env, nil, 0)
+		want := reply.Reason != targetNoCallerTerminal || env["AREEL_HOOK_LOG"] != ""
+		ran := filepath.Join(t.TempDir(), "ran")
+		cmd := exec.Command("/bin/sh", wrapper, "claude")
+		cmd.Env = []string{"PATH=" + bin + ":" + os.Getenv("PATH"), "RAN=" + ran}
+		for k, v := range env {
+			cmd.Env = append(cmd.Env, k+"="+v)
+		}
+		in := strings.NewReader(event)
+		cmd.Stdin = in
+		if out, e := cmd.CombinedOutput(); e != nil || len(out) != 0 || in.Len() != 0 {
+			t.Errorf("%v: err %v, output %q, %d bytes unread; want silence, exit 0 and the event read", env, e, out, in.Len())
+		}
+		got, e := os.ReadFile(ran)
+		if (e == nil) != want || want && string(got) != event {
+			t.Errorf("%v: areel ran %v with %d bytes, want %v (areel answers %q)", env, e == nil, len(got), want, reply.Reason)
 		}
 	}
 }
