@@ -124,6 +124,61 @@ func TestImportOfABadLogIsInterrupted(t *testing.T) {
 	}
 }
 
+// A one-shot import that is stopped from elsewhere while its log is read must
+// return, and must not claim to have imported the log.
+func TestImportOneShotStoppedWhileItsLogIsRead(t *testing.T) {
+	stopped := func(t *testing.T, e error) {
+		t.Helper()
+		if e == nil || !strings.Contains(e.Error(), "stopped from elsewhere") {
+			t.Errorf("error %v, want a stopped import", e)
+		}
+	}
+	t.Run("slow source", func(t *testing.T) {
+		store, e := OpenStore(importLibrary(t))
+		if e != nil {
+			t.Fatal(e)
+		}
+		v, log := pipedImport(t, store, "slow", false)
+		if _, e := log.WriteString(importLog); e != nil {
+			t.Fatal(e)
+		}
+		time.AfterFunc(500*time.Millisecond, func() { log.Close() })
+		done := make(chan error, 1)
+		go func() { _, e := waitImport(store, v.ID); done <- e }()
+		if v, e := store.ControlBound(v.ID, "stop"); e != nil || v.Status != "stopped" {
+			t.Fatalf("stop: %s %v", v.Status, e)
+		}
+		stopped(t, within(t, "import", func() error { return <-done }))
+		// Also when the wait only begins after the recording has ended.
+		stopped(t, within(t, "late import", func() error { _, e := waitImport(store, v.ID); return e }))
+	})
+	t.Run("large log", func(t *testing.T) {
+		lib := importLibrary(t)
+		store, e := OpenStore(lib)
+		if e != nil {
+			t.Fatal(e)
+		}
+		path := filepath.Join(t.TempDir(), "large.jsonl")
+		if e := os.WriteFile(path, []byte(strings.Repeat(importLog, 12<<20/len(importLog))), 0600); e != nil {
+			t.Fatal(e)
+		}
+		go func() {
+			for ; ; time.Sleep(time.Millisecond) {
+				d, _ := os.ReadDir(filepath.Join(lib, "recordings"))
+				if len(d) == 0 {
+					continue
+				}
+				if v, e := store.read(d[0].Name()); e == nil && v.Status == "recording" {
+					_, _ = store.ControlBound(v.ID, "stop")
+					return
+				}
+			}
+		}()
+		_, e = importWithin(t, path, "--library", lib)
+		stopped(t, e)
+	})
+}
+
 // within fails the test if f has not returned after a generous time.
 func within(t *testing.T, what string, f func() error) error {
 	t.Helper()

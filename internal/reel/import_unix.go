@@ -143,6 +143,9 @@ func ImportRender(dir string) error {
 	}
 	defer fifo.Close()
 	drained := func() {
+		if ctx.Err() != nil {
+			return // stopped before the whole source was written
+		}
 		_ = writeJSON(filepath.Join(dir, importDrained), map[string]string{"at": time.Now().UTC().Format(time.RFC3339Nano)})
 	}
 	if is.Format == transcript.FormatAsciicast {
@@ -159,12 +162,11 @@ func ImportRender(dir string) error {
 	}
 	defer src.Close()
 	cast, e := transcriptcast.Open(fifo, is.Style, is.Title) // reading src may take long
-	if e != nil {
-		return e
-	}
-	if is.Follow {
+	switch {
+	case e != nil:
+	case is.Follow:
 		e = transcriptcast.Follow(ctx, src, cast, is.Style, is.Title, time.Second)
-	} else {
+	default:
 		e = transcriptcast.Render(ctx, src, cast, is.Style, is.Title, drained)
 	}
 	if errors.Is(e, syscall.EPIPE) {

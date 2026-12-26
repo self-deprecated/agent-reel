@@ -164,7 +164,10 @@ func Open(w io.Writer, s Settings, title string) (io.Writer, error) {
 	if e := c.open(s.Size, title, time.Now()); e != nil {
 		return nil, e
 	}
-	return c, c.flush()
+	if e := c.flush(); e != nil {
+		return nil, e
+	}
+	return c, nil
 }
 
 type engine struct {
