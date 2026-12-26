@@ -122,7 +122,7 @@ type visualHistoryCutoff struct {
 	closed bool
 	// cacheMu guards cached, so an already-rendered window is served without
 	// the render lock (or the handler's render permit). Entries are only ever
-	// added, after their file is complete and synced.
+	// added, after their file is complete.
 	cacheMu sync.Mutex
 	dir     string
 	reader  *visualstore.Reader
@@ -431,10 +431,11 @@ func (c *visualHistoryCutoff) store(path string, data []byte) (err error) {
 			_ = os.Remove(path)
 		}
 	}()
-	if _, err = f.Write(data); err != nil {
-		return err
-	}
-	return f.Sync()
+	// Not synced: nothing reads the file after a crash. Its directory is new and
+	// private to this cutoff, and only this process's memory (cached) says that
+	// a window is complete.
+	_, err = f.Write(data)
+	return err
 }
 
 func (c *visualHistoryCutoff) readCached(ctx context.Context, path string, size int64) ([]byte, error) {
