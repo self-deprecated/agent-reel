@@ -24,6 +24,7 @@ const libraryListPageMax = 128
 
 type libraryGuard struct {
 	files               map[string]os.FileInfo
+	live                map[string]bool // see libraryList; nil keeps every directory strict
 	budget              *activityListBudget
 	sealName            string
 	locations           map[string]recordingLocation
@@ -38,6 +39,12 @@ func newLibraryGuard(ctx context.Context) *libraryGuard {
 }
 func librarySame(a, b os.FileInfo) bool {
 	return os.SameFile(a, b) && a.Size() == b.Size() && a.Mode() == b.Mode() && a.ModTime().Equal(b.ModTime()) && privateOwner(b)
+}
+
+// librarySameDirectory is librarySame for a directory whose entries may be
+// replaced meanwhile: size and mtime are not compared.
+func librarySameDirectory(a, b os.FileInfo) bool {
+	return os.SameFile(a, b) && a.Mode() == b.Mode() && privateOwner(b)
 }
 func (g *libraryGuard) directory(path string) error {
 	if e := g.budget.step(); e != nil {
@@ -125,7 +132,11 @@ func (g *libraryGuard) check() error {
 			}
 			continue
 		}
-		if !librarySame(before, after) {
+		same := librarySame
+		if g.live[path] {
+			same = librarySameDirectory
+		}
+		if !same(before, after) {
 			return errActivityListChanged
 		}
 		if before.IsDir() {
@@ -238,6 +249,9 @@ func libraryStateAt(root, id string, loc recordingLocation, g *libraryGuard) (St
 	}
 	if state.ID != id || !state.Target.Equal(launch.Target) || !activityText(state.Target.Backend, 128) || !activityText(state.Target.Instance, 512) || len(state.Segments) > librarySegmentsMax || len(state.Events) > libraryEventsMax || (state.Storage != nil && len(state.Storage.Warnings) > storageWarningsMax) {
 		return State{}, "", fmt.Errorf("unsupported recording metadata")
+	}
+	if g.live != nil && loc.Kind == "dir" && libraryStateOf(state.Status) == "live" {
+		g.live[dir] = true
 	}
 	return state, dir, nil
 }
@@ -471,6 +485,10 @@ func ctxOrError(ctx context.Context, e error) error {
 	return e
 }
 
+// libraryScannedContextKey carries a test's func(), run between a listing's
+// last read and its final check.
+type libraryScannedContextKey struct{}
+
 type libraryPage struct {
 	Snapshot          bool               `json:"snapshot"`
 	Coverage          string             `json:"coverage"`
@@ -551,6 +569,10 @@ func libraryListCached(ctx context.Context, root, after string, limit int, seale
 		return page, fmt.Errorf("invalid page")
 	}
 	g := newLibraryGuard(ctx)
+	// The holder of a live recording replaces its acknowledged record about
+	// every two seconds, which changes the directory but nothing a row is made
+	// of: state.json and launch.json are pinned themselves.
+	g.live = map[string]bool{}
 	dir := filepath.Join(root, "recordings")
 	for _, p := range []string{root, dir} {
 		if e := g.directory(p); e != nil {
@@ -580,6 +602,9 @@ func libraryListCached(ctx context.Context, root, after string, limit int, seale
 		page.NextAfter = id
 	}
 	libraryGroupRows(root, names, page.Items)
+	if scanned, ok := ctx.Value(libraryScannedContextKey{}).(func()); ok {
+		scanned()
+	}
 	return page, g.check()
 }
 
