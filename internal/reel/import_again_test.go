@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -154,5 +155,56 @@ func TestFailedImportSaysWhy(t *testing.T) {
 		if !said {
 			t.Errorf("no recording says %q", want)
 		}
+	}
+}
+
+// A one-shot import must not wait for a live import of its source, which only
+// ends when it is stopped.
+func TestImportOfASourceWithALiveImport(t *testing.T) {
+	lib := importLibrary(t)
+	store, e := OpenStore(lib)
+	if e != nil {
+		t.Fatal(e)
+	}
+	db, _ := t3Fixture(t)
+	if _, e := importReturns(t, db, "--library", lib, "--follow"); e != nil {
+		t.Fatal(e)
+	}
+	live := onlyRecording(t, store)
+	if out, e := importReturns(t, db, "--library", lib); e == nil || !strings.Contains(e.Error(), "live import") || !strings.Contains(e.Error(), shortID(live.ID)) {
+		t.Errorf("%v, want the live import named\n%s", e, out)
+	}
+	if v := onlyRecording(t, store); v.ID != live.ID || v.Status != "recording" {
+		t.Errorf("the live import is %s", v.Status)
+	}
+	if _, errOut, e := cliRun(t, "stop", live.ID, "--library", lib); e != nil {
+		t.Errorf("stop: %v %s", e, errOut)
+	}
+}
+
+// A one-shot import whose holder is killed partway ends with an error.
+func TestImportWhoseHolderIsKilled(t *testing.T) {
+	lib := importLibrary(t)
+	store, e := OpenStore(lib)
+	if e != nil {
+		t.Fatal(e)
+	}
+	// Large enough to be drawing for seconds.
+	cast := filepath.Join(t.TempDir(), "demo.cast")
+	writeCast(t, cast, longCast(100000))
+	go func() {
+		for deadline := time.Now().Add(20 * time.Second); time.Now().Before(deadline); time.Sleep(5 * time.Millisecond) {
+			d, _ := os.ReadDir(filepath.Join(lib, "recordings"))
+			if len(d) == 0 {
+				continue
+			}
+			if v, e := store.read(d[0].Name()); e == nil && v.Status == "recording" && owned(v.Holder) {
+				_ = syscall.Kill(v.Holder.PID, syscall.SIGKILL)
+				return
+			}
+		}
+	}()
+	if out, e := importReturns(t, cast, "--library", lib); e == nil || !strings.Contains(e.Error(), "interrupted") {
+		t.Errorf("%v, want an interrupted import\n%s", e, out)
 	}
 }

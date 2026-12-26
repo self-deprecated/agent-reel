@@ -249,6 +249,9 @@ func importCLI(args []string, out, errOut io.Writer) error {
 	if v.Status != "recording" {
 		return fmt.Errorf("import %s did not start: %s %s", shortID(v.ID), v.Status, v.Error)
 	}
+	if running, e := parseImportSpec(v.Target); e == nil && running.Follow && !*follow {
+		return fmt.Errorf("a live import of this source is running: %s; end it first with areel stop %s", shortID(v.ID), shortID(v.ID))
+	}
 	result := importResult{Recording: v.ID, Name: spec.Title, Format: fm, Events: events, Library: root, Live: *follow, Status: v.Status}
 	if !*follow {
 		if v, e = waitImport(store, v.ID); e != nil {
@@ -286,7 +289,7 @@ func waitImport(store *Store, id string) (State, error) {
 	}
 	drained := filepath.Join(dir, "segment-0001", importDrained)
 	failed := func() (State, error) {
-		v, e := store.read(id)
+		v, e := store.ControlBound(id, "status") // asks the holder, which may be gone
 		if e == nil && (v.Status == "interrupted" || v.Status == "failed") {
 			return v, fmt.Errorf("import %s %s: %s", shortID(id), v.Status, v.Error)
 		}
