@@ -562,7 +562,7 @@ func libraryCatalogRevision(view libraryHTMLPage) string {
 	for _, group := range view.Groups {
 		var rows []any
 		for _, row := range group.Rows {
-			rows = append(rows, []any{row.ID, row.Identity, row.Date(), row.Duration(), row.Status(), row.SegmentsTotal, row.DiagnosticPresent, row.Session(), row.When(), row.State, row.Size(), row.Kids.revision()})
+			rows = append(rows, []any{row.ID, row.Identity, row.Date(), row.Duration(), row.Status(), row.SegmentsTotal, row.DiagnosticPresent, row.Session(), row.When(), row.State, row.Size(), row.Sealed, row.Kids.revision()})
 		}
 		groups = append(groups, []any{group.Label, rows})
 	}

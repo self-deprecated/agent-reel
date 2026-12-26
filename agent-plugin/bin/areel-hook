@@ -2,6 +2,12 @@
 # AgentReel agent-hook shim. Silent and always exit 0: an agent must never see a
 # blocking error or output from this hook (see docs/marks-and-agents.md "Agent hooks").
 exec >/dev/null 2>&1
+# Outside Zellij and tmux areel can only answer no-caller-terminal, so it need not
+# start. The event is still read, so the agent can always finish writing it.
+if [ -z "$ZELLIJ_SESSION_NAME$TMUX$AREEL_HOOK_LOG" ]; then
+  cat
+  exit 0
+fi
 if command -v areel >/dev/null 2>&1; then
   areel hook "$@"
 elif [ -x '@areel@' ]; then

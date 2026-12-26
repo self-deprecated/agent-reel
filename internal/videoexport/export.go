@@ -93,6 +93,10 @@ const (
 	// killed by a fixed deadline.
 	MaxJobAge      = 30 * time.Minute
 	MaxJobAgeLimit = 6 * time.Hour
+	// BrowserStart bounds how long Chromium may take to start. A loaded machine
+	// needs longer than chromedp's 20 s. A Chromium that exits, or a canceled
+	// job, ends the wait at once.
+	BrowserStart = 2 * time.Minute
 )
 
 // crashDumpEnv points Chromium's crash handler (crashpad) at the job's private
@@ -230,7 +234,7 @@ func (r *Renderer) Render(parent context.Context, req Request) (result Result, e
 	go func() { defer close(served); _ = server.Serve(listener) }()
 	defer func() { _ = server.Close(); <-served }()
 	profile := filepath.Join(dir, "profile")
-	options := append(chromedp.DefaultExecAllocatorOptions[:], chromedp.ExecPath(r.config.Chromium), chromedp.UserDataDir(profile), chromedp.WindowSize(req.Width, req.Height), chromedp.Flag("host-resolver-rules", "MAP * ~NOTFOUND, EXCLUDE 127.0.0.1"), chromedp.Flag("proxy-server", origin), chromedp.Flag("proxy-bypass-list", "127.0.0.1"), chromedp.Flag("js-flags", "--max-old-space-size=512"), chromedp.Flag("disable-crash-reporter", true), chromedp.Flag("disable-breakpad", true), crashDumpEnv(dir), chromedp.ModifyCmdFunc(ownCommand))
+	options := append(chromedp.DefaultExecAllocatorOptions[:], chromedp.ExecPath(r.config.Chromium), chromedp.WSURLReadTimeout(BrowserStart), chromedp.UserDataDir(profile), chromedp.WindowSize(req.Width, req.Height), chromedp.Flag("host-resolver-rules", "MAP * ~NOTFOUND, EXCLUDE 127.0.0.1"), chromedp.Flag("proxy-server", origin), chromedp.Flag("proxy-bypass-list", "127.0.0.1"), chromedp.Flag("js-flags", "--max-old-space-size=512"), chromedp.Flag("disable-crash-reporter", true), chromedp.Flag("disable-breakpad", true), crashDumpEnv(dir), chromedp.ModifyCmdFunc(ownCommand))
 	if r.config.NoSandbox {
 		options = append(options, chromedp.NoSandbox)
 	}

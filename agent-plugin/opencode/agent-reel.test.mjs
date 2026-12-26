@@ -49,6 +49,9 @@ const toolPart = (bus, sessionID, callID, status, tool = "bash") =>
     part: { id: "prt_1", sessionID, messageID: "msg_1", type: "tool", callID, tool, state: { status, input: { command: SECRET }, output: SECRET, title: SECRET, metadata: { output: SECRET } } },
   });
 
+// The tests run as inside a Zellij session, whatever terminal runs them.
+for (const k of ["TMUX", "AREEL_HOOK_LOG", "AREEL_HOOK"]) delete process.env[k];
+process.env.ZELLIJ_SESSION_NAME = "work";
 const saved = { ...process.env };
 afterEach(() => {
   for (const k of Object.keys(process.env)) if (!(k in saved)) delete process.env[k];
@@ -58,6 +61,26 @@ afterEach(() => {
 test("module has exactly one export, the default plugin function", () => {
   expect(Object.keys(mod)).toEqual(["default"]);
   expect(typeof mod.default).toBe("function");
+});
+
+test("outside Zellij and tmux nothing is registered, unless a log is wanted", async () => {
+  for (const [env, hooked] of [
+    [{}, false],
+    [{ ZELLIJ_SESSION_NAME: "", TMUX: "" }, false],
+    [{ TMUX_PANE: "%1", ZELLIJ_PANE_ID: "0" }, false],
+    [{ ZELLIJ_SESSION_NAME: "work" }, true],
+    [{ TMUX: "/tmp/tmux-1000/default,1,0" }, true],
+    [{ AREEL_HOOK_LOG: "/tmp/hook.log" }, true],
+  ]) {
+    delete process.env.ZELLIJ_SESSION_NAME;
+    Object.assign(process.env, env);
+    const f = fake();
+    const hooks = await plugin(input, { spawn: f.spawner });
+    expect([env, Object.keys(hooks).length > 0]).toEqual([env, hooked]);
+    await hooks.event?.({ event: { id: "evt", type: "session.created", properties: { info: { id: "ses_1" } } } });
+    expect(f.spawns.length).toBe(hooked ? 1 : 0);
+    for (const k of Object.keys(env)) delete process.env[k];
+  }
 });
 
 test("root sessions start a session, child sessions a subagent", async () => {

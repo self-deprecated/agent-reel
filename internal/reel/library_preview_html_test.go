@@ -25,3 +25,29 @@ func TestCatalogCurrentPreviewHooksPreserveGoNavigation(t *testing.T) {
 		}
 	}
 }
+
+// Only a sealed, cleanly stopped card is marked as one whose still cannot
+// change, and sealing alone changes the revision, so an open catalog hears of it.
+func TestCatalogMarksOnlySealedStillsFinal(t *testing.T) {
+	for _, test := range []struct {
+		status string
+		sealed bool
+		want   bool
+	}{{"stopped", true, true}, {"stopped", false, false}, {"interrupted", true, false}, {"interrupted", false, false}, {"paused", false, false}, {"recording", false, false}} {
+		row := libraryRecording{ID: strings.Repeat("a", 32), Metadata: "observed", Format: activityFormatIndexed, PersistedStatus: test.status, State: libraryStateOf(test.status), Sealed: test.sealed}
+		var card strings.Builder
+		if err := libraryTemplates.ExecuteTemplate(&card, "card", libraryView(row)); err != nil {
+			t.Fatal(err)
+		}
+		if got := strings.Contains(card.String(), " data-preview-sealed"); got != test.want {
+			t.Errorf("%s, sealed %t: marked %t", test.status, test.sealed, got)
+		}
+	}
+	revision := func(sealed bool) string {
+		row := libraryRecording{ID: strings.Repeat("a", 32), PersistedStatus: "stopped", State: "stopped", Sealed: sealed}
+		return libraryCatalogRevision(libraryCatalog(libraryPage{Items: []libraryRecording{row}}, libraryCatalogQuery{Sort: "newest", Group: "when", Show: "all"}))
+	}
+	if revision(true) == revision(false) {
+		t.Fatal("sealing kept the catalog revision")
+	}
+}

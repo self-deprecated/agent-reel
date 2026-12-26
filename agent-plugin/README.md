@@ -14,7 +14,8 @@ requests, subagents, compactions).
 - **Never in the way.** `bin/areel-hook` discards all output and always exits
   0, and every hook is async except SessionEnd (and Claude Code's
   SessionStart), which are time-boxed to 1-2 s. Outside a recording every
-  event is dropped silently.
+  event is dropped silently, and outside Zellij and tmux `areel` is not even
+  started.
   `AREEL_HOOK=off` disables it.
 
 Layout: `.claude-plugin/` (Claude plugin and directory marketplace),

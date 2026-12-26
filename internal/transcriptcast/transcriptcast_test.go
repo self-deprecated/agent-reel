@@ -5,9 +5,11 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"io"
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -283,5 +285,25 @@ func TestNormalizeCast(t *testing.T) {
 	}
 	if _, e := ReadCastHeader(strings.NewReader(`{"version":1}`)); e == nil {
 		t.Fatal("version 1 accepted")
+	}
+}
+
+// A group of tool calls was once remembered by its items' addresses alone. A
+// collected item's address is soon used again, so a changed group could show
+// the line of an older one.
+func TestChangedGroupIsDrawnAgain(t *testing.T) {
+	s, _ := Default("codex")
+	en, e := newEngine(io.Discard, s, "t", nil)
+	if e != nil {
+		t.Fatal(e)
+	}
+	for i := range 200 {
+		path := "/file" + strconv.Itoa(i)
+		en.th.apply(tool("t", 1, transcript.ToolRead, transcript.StatusCompleted, 0, 1, transcript.Tool{Path: path}))
+		screen := escapes.ReplaceAllString(strings.Join(en.frame(at(1)), "\n"), "")
+		if !strings.Contains(screen, path+"\n") {
+			t.Fatalf("version %d of the group is not on the screen:\n%s", i, screen)
+		}
+		runtime.GC()
 	}
 }

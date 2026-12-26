@@ -68,6 +68,13 @@ func (u unit) key() any {
 	return b.String()
 }
 
+// drawn is a finished unit's lines. It keeps the items of a group, whose key is
+// only text: a new item could otherwise get the address of a collected one.
+type drawn struct {
+	lines []line
+	group []*transcript.Item
+}
+
 type styleDef struct {
 	reasoning  string
 	toolOutput int
@@ -166,7 +173,7 @@ type engine struct {
 	th    *thread
 	scr   []string
 	cast  *castWriter
-	cache map[any][]line
+	cache map[any]drawn
 	start time.Time     // the first event: footage time 0
 	prev  time.Time     // the last event drawn
 	shift time.Duration // downtime cut so far
@@ -177,7 +184,7 @@ func newEngine(w io.Writer, s Settings, title string, first []transcript.Event) 
 		return nil, e
 	}
 	def := styles[s.Base]
-	en := &engine{s: s, lk: def.build(s), th: newThread(), scr: make([]string, s.Size.Rows), cache: map[any][]line{}}
+	en := &engine{s: s, lk: def.build(s), th: newThread(), scr: make([]string, s.Size.Rows), cache: map[any]drawn{}}
 	// Some facts arrive after the first frame (T3 records the worktree just
 	// after a thread starts); offline they can be shown from the start.
 	for _, ev := range first {
@@ -235,9 +242,12 @@ func (en *engine) step(at time.Time, group []transcript.Event) {
 		keep = limit - head
 	}
 	times := map[time.Time]bool{}
-	if tm.Tick > 0 && th.busy() {
-		for t := en.prev.Add(secs(tm.Tick)); t.Before(at); t = t.Add(secs(tm.Tick)) {
+	if tick := secs(tm.Tick); tick > 0 && th.busy() {
+		for t := en.prev.Add(tick); t.Before(at); t = t.Add(tick) {
 			times[t] = true
+			if cut := at.Add(-keep).Sub(t); drop > 0 && t.After(en.prev.Add(head)) && cut > 0 {
+				t = t.Add((cut - 1) / tick * tick) // to the last tick of the cut middle
+			}
 		}
 	}
 	anims := en.animations(group, gap, keep)
@@ -355,24 +365,36 @@ func (en *engine) emit(t time.Time, dropped time.Duration) {
 }
 
 // frame lays the transcript out inline: the newest blocks that fit, then the
-// look's chrome directly below them.
+// look's chrome directly below them. It takes in more and more of the end of
+// the transcript until that fills the screen, so a frame costs the same however
+// long the transcript is.
 func (en *engine) frame(now time.Time) []string {
 	W, H := en.s.Size.Cols, en.s.Size.Rows
 	chrome := en.lk.chrome(en.th, now, W)
 	room := H - len(chrome)
 	var body []line
-	units := en.lk.units(en.th.visible())
-	for i := len(units) - 1; i >= 0 && len(body) < room; i-- {
-		u := units[i]
-		live := u.running() || (u.e != nil && u.e.item == en.th.stream && u.e.item != nil)
-		lines, ok := en.cache[u.key()]
-		if live || !ok {
-			lines = en.lk.block(u, now, W, en.th)
-			if !live {
-				en.cache[u.key()] = lines
-			}
+	used := 0 // blocks in body
+	for n, all := 8, false; len(body) < room && !all; n *= 2 {
+		var es []*entry
+		es, all = en.th.newest(n)
+		units := en.lk.units(es)
+		first := 1 // the oldest block may have more to it, further back
+		if all {
+			first = 0
 		}
-		body = append(append([]line{}, lines...), body...)
+		for i := len(units) - 1 - used; i >= first && len(body) < room; i-- {
+			u := units[i]
+			live := u.running() || (u.e != nil && u.e.item == en.th.stream && u.e.item != nil)
+			d, ok := en.cache[u.key()]
+			if live || !ok {
+				d = drawn{en.lk.block(u, now, W, en.th), u.group}
+				if !live {
+					en.cache[u.key()] = d
+				}
+			}
+			body = append(append([]line{}, d.lines...), body...)
+			used++
+		}
 	}
 	if en.s.Show.Welcome && len(body) < room {
 		body = append(en.lk.welcome(en.th, W), body...)
