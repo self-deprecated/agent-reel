@@ -24,6 +24,25 @@ import (
 // has been written to the capture (everything but the final exit event).
 const importDrained = "import-drained.json"
 
+// importRead is written there once a live import has read its source for the
+// first time, so that a source that cannot be read fails areel import.
+const importRead = "import-read.json"
+
+// firstRead calls done after the first Read that succeeds.
+type firstRead struct {
+	transcript.Source
+	done func()
+}
+
+func (s *firstRead) Read() ([]transcript.Event, error) {
+	evs, e := s.Source.Read()
+	if e == nil && s.done != nil {
+		s.done()
+		s.done = nil
+	}
+	return evs, e
+}
+
 // Start runs the owned recorder (`areel _import-feed DIR`) on a PTY, as
 // Zellij.Start runs asciinema: the visual store and FIFO exist first, and the
 // recorder's Ctrl-C on stop makes its renderer end the cast.
@@ -142,9 +161,12 @@ func ImportRender(dir string) error {
 		return e
 	}
 	defer fifo.Close()
-	drained := func() {
-		_ = writeJSON(filepath.Join(dir, importDrained), map[string]string{"at": time.Now().UTC().Format(time.RFC3339Nano)})
+	mark := func(name string) func() {
+		return func() {
+			_ = writeJSON(filepath.Join(dir, name), map[string]string{"at": time.Now().UTC().Format(time.RFC3339Nano)})
+		}
 	}
+	drained := mark(importDrained)
 	if is.Format == transcript.FormatAsciicast {
 		src, e := os.Open(is.Source)
 		if e != nil {
@@ -153,15 +175,19 @@ func ImportRender(dir string) error {
 		defer src.Close()
 		return transcriptcast.NormalizeCast(ctx, src, fifo, drained)
 	}
+	cast, e := transcriptcast.Open(fifo, is.Style, is.Title)
+	if e != nil {
+		return e
+	}
 	src, e := transcript.Open(is.Source, transcript.Options{Format: is.Format, Thread: is.Thread})
 	if e != nil {
 		return e
 	}
 	defer src.Close()
 	if is.Follow {
-		e = transcriptcast.Follow(ctx, src, fifo, is.Style, is.Title, time.Second)
+		e = transcriptcast.Follow(ctx, &firstRead{src, mark(importRead)}, cast, is.Style, is.Title, time.Second)
 	} else {
-		e = transcriptcast.Render(ctx, src, fifo, is.Style, is.Title, drained)
+		e = transcriptcast.Render(ctx, src, cast, is.Style, is.Title, drained)
 	}
 	if errors.Is(e, syscall.EPIPE) {
 		return fmt.Errorf("capture stopped reading: %w", e)

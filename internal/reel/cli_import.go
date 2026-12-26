@@ -249,6 +249,11 @@ func importCLI(args []string, out, errOut io.Writer) error {
 	if v.Status != "recording" {
 		return fmt.Errorf("import %s did not start: %s %s", shortID(v.ID), v.Status, v.Error)
 	}
+	if *follow {
+		if e = waitImportMark(store, v.ID, importRead); e != nil {
+			return e
+		}
+	}
 	result := importResult{Recording: v.ID, Name: spec.Title, Format: fm, Events: events, Library: root, Live: *follow, Status: v.Status}
 	if !*follow {
 		if v, e = waitImport(store, v.ID); e != nil {
@@ -277,29 +282,39 @@ type importResult struct {
 	Status    string            `json:"status"`
 }
 
+// importFailed reads a recording's state, with an error if its capture ended
+// badly.
+func importFailed(store *Store, id string) (State, error) {
+	v, e := store.read(id)
+	if e == nil && (v.Status == "interrupted" || v.Status == "failed") {
+		return v, fmt.Errorf("import %s %s: %s", shortID(id), v.Status, v.Error)
+	}
+	return v, nil
+}
+
+// waitImportMark waits for the renderer to write a mark into its segment, or for
+// someone else to stop the recording.
+func waitImportMark(store *Store, id, name string) error {
+	dir, e := store.dir(id)
+	if e != nil {
+		return e
+	}
+	for {
+		if _, e := os.Stat(filepath.Join(dir, "segment-0001", name)); e == nil {
+			return nil
+		}
+		if v, e := importFailed(store, id); e != nil || v.Status == "stopped" {
+			return e
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+}
+
 // waitImport waits for the renderer to write the whole source, stops the
 // recording and waits for it to be sealed.
 func waitImport(store *Store, id string) (State, error) {
-	dir, e := store.dir(id)
-	if e != nil {
+	if e := waitImportMark(store, id, importDrained); e != nil {
 		return State{}, e
-	}
-	drained := filepath.Join(dir, "segment-0001", importDrained)
-	failed := func() (State, error) {
-		v, e := store.read(id)
-		if e == nil && (v.Status == "interrupted" || v.Status == "failed") {
-			return v, fmt.Errorf("import %s %s: %s", shortID(id), v.Status, v.Error)
-		}
-		return v, nil
-	}
-	for {
-		if _, e := os.Stat(drained); e == nil {
-			break
-		}
-		if v, e := failed(); e != nil {
-			return v, e
-		}
-		time.Sleep(100 * time.Millisecond)
 	}
 	v, e := store.ControlBound(id, "stop")
 	if e != nil && !strings.Contains(e.Error(), "pending") {
@@ -309,7 +324,7 @@ func waitImport(store *Store, id string) (State, error) {
 		if loc, e := store.locate(id); e == nil && loc.Kind == "sealed" {
 			return store.read(id)
 		}
-		if v, e := failed(); e != nil {
+		if v, e := importFailed(store, id); e != nil {
 			return v, e
 		}
 	}
