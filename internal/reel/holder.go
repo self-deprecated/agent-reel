@@ -902,9 +902,10 @@ func ensureKeeps(v State) bool {
 
 // finished reports whether an explicit start may supersede v: it stopped, or it
 // was interrupted and recover, which first proves its processes absent, has
-// sealed it since.
+// sealed it since. An import has no session that could come back, so a settled
+// interruption finishes it too; the recording stays for recover.
 func (s *Store) finished(v State) bool {
-	if v.Status == "stopped" {
+	if v.Status == "stopped" || v.Target.Backend == importBackendName && settledInterruption(v) {
 		return true
 	}
 	loc, e := s.locate(v.ID)
