@@ -15,6 +15,8 @@ jobs:
     if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success'
     runs-on: blacksmith-6vcpu-macos-26
     steps:
+      # Blacksmith's image has an older Homebrew index, so it would install older dependencies than users get.
+      - run: brew update
       - run: brew install --cask self-deprecated/tap/agent-reel
       - run: areel version
       - name: Doctor finds the capture prerequisites
