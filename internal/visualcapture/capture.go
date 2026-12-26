@@ -552,13 +552,14 @@ const stallLooks = 20
 
 // watchdog declares a stall once more than stallLooks looks in a row found
 // pending work and no commit, so never early and at most one look late. It
-// counts looks and never compares clocks: a process that was not running
-// (stopped, a paused VM, starved by swapping) could not commit either, and
-// however long that took it wakes to a single look, so its pipeline still gets
-// the time to catch up.
+// counts looks, each a full interval after the one before, and never compares
+// clocks: a process that was not running (stopped, a paused VM, starved by
+// swapping) could not commit either, and however long that took it wakes to a
+// single look, so its pipeline still gets the time to catch up.
 func (c *Capture) watchdog(queued func() int) {
-	ticker := time.NewTicker(c.limits.StallAge / stallLooks)
-	defer ticker.Stop()
+	look := c.limits.StallAge / stallLooks
+	timer := time.NewTimer(look)
+	defer timer.Stop()
 	looks := 0
 	commits := c.commits.Load()
 	for {
@@ -567,9 +568,12 @@ func (c *Capture) watchdog(queued func() int) {
 			return
 		case <-c.failed:
 			return
-		case <-ticker.C:
+		case <-timer.C:
 			n := c.commits.Load()
 			idle := !c.working.Load() && !c.buffered.Load() && queued() == 0
+			// After looking: the next look must not come sooner because this one
+			// ran late, as a ticker's would.
+			timer.Reset(look)
 			if n != commits || idle {
 				looks, commits = 0, n
 			}
