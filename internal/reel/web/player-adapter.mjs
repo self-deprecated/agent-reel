@@ -100,12 +100,12 @@ if (parent === window && location.pathname.startsWith('/player/')) {
     new Promise(resolve => setTimeout(resolve, 3000)),
   ]).catch(() => {});
   let player, speed = 1, playing = false, duration = null;
-  // A replacement (history's swap, below) reads 0 until its first playing or
-  // seeked places it where it was created for (target), and whether it plays
-  // there (targetPlaying) is known only from how it was created. A failed
-  // player is no longer placed either. last is the last position reported
-  // (by lastFrom).
-  let placed = true, target = 0, targetPlaying = false, last = -1, lastFrom = null;
+  // A history player, the first as well as a replacement (swap, below), reads 0
+  // until its first playing or seeked places it where it was created for
+  // (target), and whether it plays there (targetPlaying) is known only from how
+  // it was created. A failed player is no longer placed either. last is the last
+  // position reported (by lastFrom).
+  let placed = !history, target = Number(host.dataset.at) || 0, targetPlaying = true, last = -1, lastFrom = null;
   // A player recreated paused is held until it next plays (swap, below). Its
   // positioning load may hang (a dead connection): after the viewer's own
   // history deadline it is reported failed, as the player reports a failed
@@ -211,7 +211,7 @@ if (parent === window && location.pathname.startsWith('/player/')) {
       // The owning viewer mirrors speed between the parent and its panels.
       if (history) notify('speed', { speed });
     };
-    create(Number(host.dataset.at), true);
+    create(target, targetPlaying);
     // The owning viewer may change the colours: only our own parent document,
     // same origin, with a valid spec. History recreates the player at the
     // same position; Live and the still frame reload this document with the
@@ -324,7 +324,7 @@ if (parent === window && location.pathname.startsWith('/player/')) {
       new MutationObserver(decorate).observe(host, { childList: true, subtree: true });
       decorate();
       // Report the position so the viewer can highlight the current mark
-      // (not before a replacement is placed: it reads 0 until then). Each
+      // (not before the player is placed: it reads 0 until then). Each
       // player reports once when placed, even where the last one stood: a
       // sidecar takes that as the child playing again after a failure.
       setInterval(async () => {

@@ -5,7 +5,9 @@ package reel
 import (
 	"context"
 	"net/http"
+	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -15,12 +17,14 @@ import (
 
 // reopenBrowser serves a recording to a real browser through a server that
 // outlives its library handler, so a restart keeps the address. down makes the
-// server drop connections, busy makes it refuse history for now.
+// server drop connections, busy makes it refuse history for now. Before either,
+// a history request waits for held, if there is one, to close.
 type reopenBrowser struct {
 	*visualGUI
 	ctx        context.Context
 	base       string
 	down, busy atomic.Bool
+	held       atomic.Pointer[chan struct{}]
 	now        atomic.Pointer[libraryHandler]
 }
 
@@ -29,6 +33,9 @@ func newReopenBrowser(t *testing.T, sealed bool) *reopenBrowser {
 	b := &reopenBrowser{visualGUI: reopenFixture(t, sealed)}
 	b.now.Store(b.h)
 	b.base = b.serve(func(w http.ResponseWriter, r *http.Request) bool {
+		if held := b.held.Load(); held != nil && strings.HasPrefix(r.URL.Path, "/history/") {
+			<-*held
+		}
 		if b.down.Load() {
 			panic(http.ErrAbortHandler)
 		}
@@ -210,6 +217,61 @@ func TestBrowserHistoryBusyLibrary(t *testing.T) {
 		t.Fatal(href, label)
 	}
 	b.quiet()
+}
+
+// The player reads 0 while its first load runs. Nobody takes that for its
+// position: not the page when the load fails, however late, nor a speed switch
+// made meanwhile. The load is held until the frame has had two chances to report.
+func TestBrowserHistorySlowFirstLoadKeepsPosition(t *testing.T) {
+	for _, c := range []struct{ outcome, status, label string }{
+		{"busy", "Playback stopped: the library is busy.", "Try again from 1:10"},
+		{"expired", "This saved view has expired.", "Continue from 1:10"},
+		{"down", "Playback stopped: the library is not answering.", "Try again from 1:10"},
+		{"plays", "Playing", ""},
+		{"speed switch", "Playing", ""},
+		{"seek", "Playing", ""},
+	} {
+		t.Run(c.outcome, func(t *testing.T) {
+			b := newReopenBrowser(t, true)
+			// The frame's one 500 ms interval reports the position.
+			addScript(t, b.ctx, `if(location.pathname.startsWith('/player/')){const set=window.setInterval;window.ticks=0;window.setInterval=(f,ms,...a)=>set(ms===500?()=>{void f();window.ticks++}:f,ms,...a)}`)
+			held := make(chan struct{})
+			release := sync.OnceFunc(func() { close(held) })
+			t.Cleanup(release)
+			b.held.Store(&held)
+			const frame = `document.querySelector('#terminal-frame')`
+			ticked := chromedp.Poll(frame+`?.contentWindow?.ticks>=2`, nil)
+			runBrowser(t, b.ctx, chromedp.Navigate(b.base+viewerURL(b.id, "history", 1, 70)), ticked)
+			switch c.outcome {
+			case "busy":
+				b.busy.Store(true)
+			case "expired":
+				b.lose("restart")
+			case "down":
+				b.down.Store(true)
+			case "seek":
+				runBrowser(t, b.ctx, chromedp.Evaluate(frame+`.contentWindow.postMessage({agentReel:'seek',at:150},location.origin)`, nil))
+			case "speed switch":
+				runBrowser(t, b.ctx, chromedp.Evaluate(frame+`.contentDocument.querySelector('.reel-speed').click()`, nil))
+			}
+			release()
+			runBrowser(t, b.ctx, chromedp.Poll(`document.querySelector('#player-status')?.textContent===`+strconv.Quote(c.status), nil))
+			if c.label != "" {
+				if href, label := b.button(); !strings.HasSuffix(href, "&at=70") || label != c.label {
+					t.Fatal(href, label)
+				}
+				return
+			}
+			if c.outcome == "seek" {
+				dvrSafetyText(t, b.ctx, "VIEW-AT-130.0")
+				return
+			}
+			dvrSafetyText(t, b.ctx, "VIEW-AT-070.0")
+			if c.outcome == "speed switch" {
+				runBrowser(t, b.ctx, chromedp.Poll(frame+`.contentDocument.querySelector('.reel-speed')?.textContent==='1.5×'`, nil))
+			}
+		})
+	}
 }
 
 // The button takes the keyboard focus over from the player it replaces, and
