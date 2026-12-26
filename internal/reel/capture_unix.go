@@ -178,7 +178,7 @@ func (c *capture) Stop(ctx context.Context) error {
 }
 func (z *Zellij) Start(ctx context.Context, t Target, spec CaptureSpec) (Observer, error) {
 	return startRecorder(ctx, recorderSpec{Executable: z.Executable, Asciinema: z.Asciinema, Self: z.Self, Helper: z.Helper,
-		Check: z.Check, Observe: z.Observe, Env: cleanCaptureEnv(t.Address)}, t, spec)
+		Check: z.Check, Observe: z.Observe, QueriesRepaint: true, Env: cleanCaptureEnv(t.Address)}, t, spec)
 }
 
 // recorderSpec is what starting a capture needs from a backend: its client
@@ -188,7 +188,12 @@ type recorderSpec struct {
 	Executable, Asciinema, Self, Helper string
 	Check                               func(context.Context) error
 	Observe                             func(context.Context, Target) (Observation, error)
-	Env                                 []string
+	// Geometry is Observe's geometry alone, asked while recording; nil uses
+	// Observe.
+	Geometry func(context.Context, Target) (Geometry, error)
+	// QueriesRepaint: the backend repaints its views when queried.
+	QueriesRepaint bool
+	Env            []string
 }
 
 // startRecorder runs asciinema on an owned PTY with `areel _watch` (the
@@ -274,19 +279,28 @@ func startRecorder(ctx context.Context, r recorderSpec, t Target, spec CaptureSp
 			c.live = &LiveCapability{Version: 1, Recording: spec.RecordingID, Segment: spec.Segment, Socket: socket}
 			c.mu.Unlock()
 		}
-		c.startFollow(func(ctx context.Context) (Geometry, error) {
-			o, e := r.Observe(ctx, t)
-			return o.Geometry, e
-		}, followInterval)
+		geometry := r.Geometry
+		if geometry == nil {
+			geometry = func(ctx context.Context, t Target) (Geometry, error) {
+				o, e := r.Observe(ctx, t)
+				return o.Geometry, e
+			}
+		}
+		activity := followActivity{Changes: sink.Lines}
+		if r.QueriesRepaint {
+			activity = followActivity{Changes: viewChanges(sink.View), Repaints: sink.Lines}
+		}
+		c.startFollow(func(ctx context.Context) (Geometry, error) { return geometry(ctx, t) },
+			newFollowPace(activity, followInterval, followFallback, time.Now()))
 	}
 	return observer, err
 }
 
-// startFollow re-observes the target every interval until the capture is
+// startFollow re-observes the target whenever pace asks until the capture is
 // done and resizes the recorder PTY when the effective geometry changes, so
 // `zellij watch` re-renders at the new size and the cast records the resize.
 // An unusable observation keeps the last good size (see GeometryFollow).
-func (c *capture) startFollow(observe func(context.Context) (Geometry, error), interval time.Duration) {
+func (c *capture) startFollow(observe func(context.Context) (Geometry, error), pace *followPace) {
 	c.mu.Lock()
 	c.observation.Follow = &GeometryFollow{Current: c.observation.Geometry}
 	c.mu.Unlock()
@@ -298,7 +312,7 @@ func (c *capture) startFollow(observe func(context.Context) (Geometry, error), i
 		cancel()
 	}()
 	go func() {
-		tick := time.NewTicker(interval)
+		tick := time.NewTicker(pace.interval)
 		defer tick.Stop()
 		for {
 			select {
@@ -306,27 +320,30 @@ func (c *capture) startFollow(observe func(context.Context) (Geometry, error), i
 				return
 			case <-tick.C:
 			}
+			if !pace.due(time.Now()) {
+				continue
+			}
 			g, err := observe(ctx)
-			c.followStep(g, err, time.Now())
+			pace.queried(c.followStep(g, err, time.Now()), err != nil)
 		}
 	}()
 }
 
-// followStep applies one re-observation.
-func (c *capture) followStep(g Geometry, err error, at time.Time) {
+// followStep applies one re-observation and reports whether it resized.
+func (c *capture) followStep(g Geometry, err error, at time.Time) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	f := c.observation.Follow
 	if f == nil {
-		return
+		return false
 	}
 	select {
 	case <-c.done:
-		return
+		return false
 	default:
 	}
 	if !f.consider(g, err, at) {
-		return
+		return false
 	}
 	resize := c.resize
 	if resize == nil {
@@ -334,9 +351,10 @@ func (c *capture) followStep(g Geometry, err error, at time.Time) {
 	}
 	if e := resize(g); e != nil {
 		f.hold(fmt.Errorf("resize recorder PTY to %dx%d: %w", g.Columns, g.Rows, e), at)
-		return
+		return false
 	}
 	f.applied(g)
+	return true
 }
 
 // setWinsize sets the PTY window size through the file's raw connection.

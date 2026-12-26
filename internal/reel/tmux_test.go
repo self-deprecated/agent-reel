@@ -159,3 +159,29 @@ func TestTmuxObserve(t *testing.T) {
 		t.Fatalf("queries %q do not name the session exactly", args)
 	}
 }
+
+// While recording only the size is asked for: the same answer as Observe's, in
+// one tmux process.
+func TestTmuxGeometryIsOneQuery(t *testing.T) {
+	exe, log := fakeTmux(t, "", "132 42 on", "attached,focused,UTF-8")
+	x := &Tmux{Executable: exe, Socket: filepath.Join(t.TempDir(), "default")}
+	target, e := x.Resolve(context.Background(), "work")
+	if e != nil {
+		t.Fatal(e)
+	}
+	g, e := x.geometry(context.Background(), target)
+	if e != nil {
+		t.Fatal(e)
+	}
+	args, _ := os.ReadFile(log)
+	if n := strings.Count(string(args), "\n"); n != 1 {
+		t.Fatalf("%d tmux processes: %q", n, args)
+	}
+	if o, e := x.Observe(context.Background(), target); e != nil || o.Geometry != g {
+		t.Fatalf("geometry %+v, Observe %+v %v", g, o.Geometry, e)
+	}
+	target.Name = "other"
+	if _, e = x.geometry(context.Background(), target); e == nil {
+		t.Fatal("a mismatched target was queried")
+	}
+}

@@ -7,11 +7,13 @@ import (
 	"errors"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
 
 	"github.com/creack/pty"
+	"github.com/self-deprecated/agent-reel/internal/castexport"
 )
 
 // TestGeometryFollowConsider covers change detection: only a usable changed
@@ -134,7 +136,9 @@ func TestCaptureFollowResizesPTY(t *testing.T) {
 		{Geometry{600, 24}, nil},
 		{Geometry{190, 60}, nil},
 	}}
-	c.startFollow(script.observe, 5*time.Millisecond)
+	var looks atomic.Int64
+	busy := followActivity{Changes: func() int64 { return looks.Add(1) }}
+	c.startFollow(script.observe, newFollowPace(busy, 5*time.Millisecond, time.Hour, time.Now()))
 	deadline := time.Now().Add(5 * time.Second)
 	for !script.done() {
 		if time.Now().After(deadline) {
@@ -155,6 +159,242 @@ func TestCaptureFollowResizesPTY(t *testing.T) {
 	}
 	if !nonblocking(t, master) {
 		t.Fatal("resizing switched the master to blocking mode")
+	}
+}
+
+// followSim drives followPace on a virtual clock against one session. A query
+// repaints every recorder's view when the backend does that.
+type followSim struct {
+	start, now       time.Time
+	tick             int
+	changes, repaint int64
+	size, followed   Geometry
+	stale            int  // queries that still answer with the followed size
+	failing, flaky   bool // every query, or every other one, fails
+	paces            []*followPace
+	queries          int
+	echo             bool
+	late             int         // every late-th query's repaint takes 3 s, not half an interval
+	echoes           []time.Time // repaints under way
+}
+
+func newFollowSim(recorders int, echo bool) *followSim {
+	s := &followSim{start: time.Unix(1000, 0), now: time.Unix(1000, 0), echo: echo}
+	a := followActivity{Changes: func() int64 { return s.changes }}
+	if echo {
+		a.Repaints = func() int64 { return s.repaint }
+	}
+	for range recorders {
+		s.paces = append(s.paces, newFollowPace(a, followInterval, followFallback, s.now))
+	}
+	return s
+}
+
+// run advances d, one follow interval at a time. As with a real ticker, looks
+// come alternately a little early and a little late.
+func (s *followSim) run(d time.Duration) {
+	for range (d + followInterval - 1) / followInterval {
+		s.tick++
+		s.now = s.start.Add(time.Duration(s.tick)*followInterval + time.Duration(s.tick%2)*time.Millisecond)
+		for len(s.echoes) > 0 && !s.echoes[0].After(s.now) {
+			s.repaint, s.echoes = s.repaint+1, s.echoes[1:]
+		}
+		for _, p := range s.paces {
+			if !p.due(s.now) {
+				continue
+			}
+			s.queries++
+			if s.echo {
+				lag := followInterval / 2
+				if s.late > 0 && s.queries%s.late == 0 {
+					lag = 3 * time.Second
+				}
+				s.echoes = append(s.echoes, s.now.Add(lag))
+			}
+			answer := s.size
+			if s.stale > 0 {
+				s.stale--
+				answer = s.followed
+			}
+			failed := s.failing || s.flaky && s.queries%2 == 0
+			resized := !failed && answer != s.followed
+			if resized {
+				s.followed = answer
+			}
+			p.queried(resized, failed)
+		}
+	}
+}
+
+// resize changes the size as a redraw that leaves every cell as it was; on a
+// backend whose queries do not repaint, that output counts as a change.
+func (s *followSim) resize(g Geometry) {
+	s.size = g
+	if s.echo {
+		s.repaint++
+	} else {
+		s.changes++
+	}
+}
+
+func (s *followSim) queriesIn(d time.Duration) int {
+	before := s.queries
+	s.run(d)
+	return s.queries - before
+}
+
+// An idle target is queried at the fallback only, also when each query repaints
+// the views of several recorders (which must not keep waking each other), and
+// so is one whose queries keep failing. An active one is queried once per
+// interval, as often as before.
+func TestFollowPaceQueries(t *testing.T) {
+	perHour := int(time.Hour / followFallback)
+	for _, echo := range []bool{false, true} {
+		s := newFollowSim(1, echo)
+		s.run(5 * time.Minute)
+		if n := s.queriesIn(time.Hour); n > perHour+1 || n < perHour-1 {
+			t.Errorf("echo %v: idle hour made %d queries, want about %d", echo, n, perHour)
+		}
+		s.failing = true
+		s.run(5 * time.Minute)
+		if n := s.queriesIn(time.Hour); n > perHour+1 || n < perHour-1 {
+			t.Errorf("echo %v: failing hour made %d queries, want about %d", echo, n, perHour)
+		}
+		s.failing, s.flaky = false, true
+		s.run(5 * time.Minute)
+		if n := s.queriesIn(time.Hour); n > 2*perHour+2 {
+			t.Errorf("echo %v: idle hour with every other query failing made %d queries, want at most %d", echo, n, 2*perHour)
+		}
+		s.flaky = false
+		busy := 0
+		for range 100 {
+			s.changes++
+			busy += s.queriesIn(followInterval)
+		}
+		if busy != 100 {
+			t.Errorf("echo %v: 100 busy intervals made %d queries", echo, busy)
+		}
+	}
+	for late := 1; late <= 5; late++ {
+		s := newFollowSim(1, true)
+		s.late = late
+		s.run(5 * time.Minute)
+		if n := s.queriesIn(time.Hour); n > 2*perHour+2 {
+			t.Errorf("idle hour with every repaint number %d late made %d queries, want at most %d", late, n, 2*perHour)
+		}
+	}
+	s := newFollowSim(4, true)
+	s.run(5 * time.Minute)
+	if n := s.queriesIn(time.Hour); n > 4*3*perHour {
+		t.Errorf("four recorders of one idle session made %d queries in an hour", n)
+	}
+}
+
+// A size change that alters no cell is followed at the next look, however long
+// the target was idle, and also in bursts.
+func TestFollowPaceInvisibleResize(t *testing.T) {
+	for _, echo := range []bool{false, true} {
+		for _, idle := range []time.Duration{0, 10 * time.Second, 5 * time.Minute} {
+			s := newFollowSim(1, echo)
+			s.run(5 * time.Minute)
+			for i, g := range []Geometry{{140, 40}, {90, 30}, {120, 36}} {
+				s.run(idle)
+				s.resize(g)
+				// Right after a resize the redraw may pass for the query's own.
+				s.run(2 * followInterval)
+				if s.followed != g {
+					t.Errorf("echo %v, idle %s: resize %d not followed", echo, idle, i)
+				}
+			}
+		}
+	}
+}
+
+// A busy server may answer with the old size after it announced a resize, and
+// its redraw then passes for the query's own repaint. The next look finds it.
+func TestFollowPaceStaleAnswer(t *testing.T) {
+	s := newFollowSim(1, true)
+	s.run(5 * time.Minute)
+	for i, g := range []Geometry{{100, 30}, {120, 36}} {
+		s.stale = 3
+		s.resize(g)
+		s.run(4 * followInterval)
+		if s.followed != g {
+			t.Fatalf("resize %d not followed after three stale answers", i)
+		}
+		s.run(5 * time.Minute)
+	}
+}
+
+// A resize whose first queries time out is followed as soon as one answers,
+// also when nothing else wakes the loop.
+func TestFollowPaceRetriesFailures(t *testing.T) {
+	for _, echo := range []bool{false, true} {
+		s := newFollowSim(1, echo)
+		s.run(5 * time.Minute)
+		s.failing = true
+		s.resize(Geometry{100, 30})
+		s.run(followLooks * followInterval)
+		s.failing = false
+		s.run(followInterval)
+		if s.followed != (Geometry{100, 30}) {
+			t.Errorf("echo %v: not followed after %d failed queries", echo, followLooks)
+		}
+	}
+}
+
+// A resize hidden in the repaint of a query that activity caused is found by
+// the next look, not the fallback, during all the looks before the backoff.
+func TestFollowPaceResizeInsideRepaint(t *testing.T) {
+	s := newFollowSim(1, true)
+	s.run(5 * time.Minute)
+	for look := range followLooks {
+		g := Geometry{100 + look, 30}
+		s.changes++
+		s.run(time.Duration(1+look) * followInterval)
+		s.resize(g)
+		s.run(followInterval)
+		if s.followed != g {
+			t.Fatalf("look %d: a resize inside a query's repaint was not followed", look)
+		}
+		s.run(5 * time.Minute)
+	}
+}
+
+// Only what the view shows at a look counts, not what it showed in between or
+// where the cursor is.
+func TestViewChanges(t *testing.T) {
+	screen := func(cols int, text string) castexport.Screen {
+		row := make([]castexport.Cell, cols)
+		for i := range row {
+			row[i] = castexport.Cell{Char: ' ', Width: 1}
+		}
+		for i, r := range text {
+			row[i].Char = r
+		}
+		return castexport.Screen{Cols: cols, Rows: 1, Cells: [][]castexport.Cell{row}}
+	}
+	var view castexport.Screen
+	changes := viewChanges(func() castexport.Screen { return view })
+	moved := screen(9, "floating")
+	moved.Cursor.Col = 3
+	for i, step := range []struct {
+		shown []castexport.Screen
+		want  int64
+	}{
+		{nil, 0},
+		{[]castexport.Screen{screen(9, "floating")}, 1},
+		{nil, 1},
+		{[]castexport.Screen{screen(9, "below"), screen(9, "floating")}, 1},
+		{[]castexport.Screen{moved}, 1},
+		{[]castexport.Screen{screen(9, "below")}, 2},
+		{[]castexport.Screen{screen(12, "below")}, 3},
+	} {
+		for _, view = range step.shown {
+		}
+		if got := changes(); got != step.want {
+			t.Fatalf("step %d: %d changes, want %d", i, got, step.want)
+		}
 	}
 }
 

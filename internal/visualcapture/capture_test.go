@@ -461,6 +461,37 @@ func TestUnchangedRedrawsCreateOneView(t *testing.T) {
 	noRawDuplicate(t, rec, sentinel)
 }
 
+// Lines counts all output; View follows what is recorded, before any commit.
+func TestLinesAndView(t *testing.T) {
+	s := startSession(t, config(recordingDir(t), 1, testLimits()), fakes(newFakeTerminal(20, 4), &hookedWriter{}))
+	if v := s.c.View(); v.Cols != 0 || s.c.Lines() != 0 {
+		t.Fatalf("before any input: %d lines, view %dx%d", s.c.Lines(), v.Cols, v.Rows)
+	}
+	s.write(castHeader(20, 4))
+	for i, step := range []struct {
+		kind, data string
+		cols       int
+		first      rune
+		cursor     int
+	}{
+		{"o", "redraw", 20, ' ', 0},
+		{"o", "hello", 20, 'h', 0},
+		{"o", "cursor:7", 20, 'h', 7},
+		{"r", "30x5", 30, ' ', 0},
+	} {
+		// The marker after it proves the step was interpreted.
+		s.write(castEvent("0.1", step.kind, step.data), castEvent("0.1", "m", ""))
+		waitFor(t, step.data, func() bool { return s.c.Lines() == int64(2*i+3) })
+		if v := s.c.View(); v.Cols != step.cols || v.Cells[0][0].Char != step.first || v.Cursor.Col != step.cursor {
+			t.Fatalf("%s: view %dx%d starting %q, cursor %+v", step.data, v.Cols, v.Rows, v.Cells[0][0].Char, v.Cursor)
+		}
+	}
+	s.write(castEvent("0.1", "x", "0"))
+	if err := s.finish(); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // ---------------------------------------------------------------------------
 // A3: true idle
 

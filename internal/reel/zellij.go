@@ -147,7 +147,7 @@ func (z *Zellij) query(ctx context.Context, t Target, args ...string) ([]byte, e
 // refused as ambiguous. With no client no tab is active and `watch` shows the
 // first tab: refused as well.
 func (z *Zellij) Observe(ctx context.Context, t Target) (Observation, error) {
-	o := Observation{At: time.Now().UTC(), GeometrySupport: "supported", Readiness: "unverified", Visibility: "unknown", Uncertainty: "point-in-time query; no atomic first-frame guarantee; every regular client must be on one tab, sized to the smallest client; while recording, geometry is re-observed about every 1.5s and a changed size is followed up to one interval late; a later unsupported view (clients on different tabs, no client) or unsupported size keeps the last good size and is not enforced"}
+	o := Observation{At: time.Now().UTC(), GeometrySupport: "supported", Readiness: "unverified", Visibility: "unknown", Uncertainty: "point-in-time query; no atomic first-frame guarantee; every regular client must be on one tab, sized to the smallest client; while recording, geometry is re-observed at most every 1.5s after output and about every 30s without any; a changed size is normally followed within about 1.5s, at worst about 30s late; a later unsupported view (clients on different tabs, no client) or unsupported size keeps the last good size and is not enforced"}
 	if e := z.validate(ctx, t); e != nil {
 		return o, e
 	}

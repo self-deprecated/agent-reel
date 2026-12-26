@@ -383,6 +383,56 @@ func TestZellijFollowHoldsWithoutClient(t *testing.T) {
 	}
 }
 
+// Resizes of an idle session that change nothing on screen (no frames, no bars,
+// a lone prompt) are followed from Zellij's redraw, well before the fallback,
+// although Zellij also redraws for the recorder's own queries.
+func TestZellijFollowInvisibleResize(t *testing.T) {
+	z, name := throwawayZellij(t)
+	config := filepath.Join(os.Getenv("XDG_CONFIG_HOME"), "zellij")
+	if err := os.MkdirAll(filepath.Join(config, "layouts"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(config, "layouts", "bare.kdl"), []byte("layout {\n    pane\n}\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	settings := "session_serialization false\nshow_startup_tips false\nshow_release_notes false\npane_frames false\ndefault_layout \"bare\"\n"
+	if err := os.WriteFile(filepath.Join(config, "config.kdl"), []byte(settings), 0600); err != nil {
+		t.Fatal(err)
+	}
+	client := attachZellijClient(t, 100, 30, "--session", name)
+	target, err := z.Resolve(context.Background(), name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "session view", 20*time.Second, func() bool { _, e := z.Observe(context.Background(), target); return e == nil })
+	time.Sleep(time.Second)
+	recording := visualRecordingDir(t)
+	spec := CaptureSpec{Directory: filepath.Join(recording, "segment-0001"), RecordingID: filepath.Base(recording), Segment: 1, Format: activityFormatIndexed}
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	defer cancel()
+	observer, err := z.Start(ctx, target, spec)
+	if observer != nil {
+		defer func() {
+			stop, c := context.WithTimeout(context.Background(), 10*time.Second)
+			defer c()
+			_ = observer.Stop(stop)
+		}()
+	}
+	if err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	for _, g := range []Geometry{{120, 40}, {90, 24}} {
+		// Past the first backoff steps, so only the redraw can be the reason.
+		time.Sleep(12 * time.Second)
+		if err := setWinsize(client.master, g); err != nil {
+			t.Fatal(err)
+		}
+		waitFor(t, "the recording to follow the resize", 6*time.Second, func() bool {
+			return observer.Observation().Follow.Current == g
+		})
+	}
+}
+
 // The same native observer used by holders must drain a pause, open the next
 // segment, and commit a final stop without ending the user's Zellij session.
 func TestZellijFollowPauseResumeStop(t *testing.T) {

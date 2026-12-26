@@ -218,3 +218,36 @@ func TestTmuxSessionEndInterrupts(t *testing.T) {
 		t.Fatal("a session that ended reads as a clean capture")
 	}
 }
+
+// Resizes of an idle session that change nothing on screen (no status line, a
+// lone prompt) are followed from tmux's redraw, well before the fallback.
+func TestTmuxFollowsInvisibleResize(t *testing.T) {
+	x, name := throwawayTmux(t, 100, 30)
+	tmuxRun(t, x, "set-option", "-g", "status", "off")
+	target, err := x.Resolve(context.Background(), name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	recording := visualRecordingDir(t)
+	spec := CaptureSpec{Directory: filepath.Join(recording, "segment-0001"), RecordingID: filepath.Base(recording), Segment: 1, Format: activityFormatIndexed}
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	observer, err := x.Start(ctx, target, spec)
+	if observer != nil {
+		defer func() {
+			stop, c := context.WithTimeout(context.Background(), 10*time.Second)
+			defer c()
+			_ = observer.Stop(stop)
+		}()
+	}
+	if err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	for _, g := range []Geometry{{120, 40}, {90, 24}} {
+		time.Sleep(4 * time.Second)
+		tmuxRun(t, x, "resize-window", "-t", "="+name+":", "-x", fmt.Sprint(g.Columns), "-y", fmt.Sprint(g.Rows))
+		waitFor(t, "the recording to follow the resize", 10*time.Second, func() bool {
+			return observer.Observation().Follow.Current == g
+		})
+	}
+}
