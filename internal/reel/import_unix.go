@@ -24,38 +24,6 @@ import (
 // has been written to the capture (everything but the final exit event).
 const importDrained = "import-drained.json"
 
-// importRead is written there once a live import has read its source for the
-// first time, so that a source that cannot be read fails areel import.
-const importRead = "import-read.json"
-
-// importFailure is written there with the reason a renderer failed for, which
-// its exit status does not tell.
-const importFailure = "import-failure.json"
-
-type importReason struct {
-	Error string `json:"error"`
-}
-
-// importReadLimit bounds opening a source and reading it for the first time.
-// Even a very large log takes seconds; a pipe that nobody closes never ends.
-var importReadLimit = 5 * time.Minute
-
-// firstRead calls done after the first Read that succeeds, and fails that Read
-// if done does.
-type firstRead struct {
-	transcript.Source
-	done func() error
-}
-
-func (s *firstRead) Read() ([]transcript.Event, error) {
-	evs, e := s.Source.Read()
-	if e == nil && s.done != nil {
-		e = s.done()
-		s.done = nil
-	}
-	return evs, e
-}
-
 // Start runs the owned recorder (`areel _import-feed DIR`) on a PTY, as
 // Zellij.Start runs asciinema: the visual store and FIFO exist first, and the
 // recorder's Ctrl-C on stop makes its renderer end the cast.
@@ -152,15 +120,6 @@ func ImportFeed(dir string) error {
 // cast when told to stop (Ctrl-C). Following, it keeps rendering new events
 // until then.
 func ImportRender(dir string) error {
-	e := importRender(dir)
-	// A broken pipe only says that the capture failed first, for its own reason.
-	if e != nil && !errors.Is(e, syscall.EPIPE) {
-		_ = writeJSON(filepath.Join(dir, importFailure), importReason{e.Error()})
-	}
-	return e
-}
-
-func importRender(dir string) error {
 	var w watchSpec
 	if e := readJSON(filepath.Join(dir, "watch.json"), &w); e != nil {
 		return e
@@ -183,13 +142,9 @@ func importRender(dir string) error {
 		return e
 	}
 	defer fifo.Close()
-	// Someone waits for a mark: without it, end the capture.
-	mark := func(name string) {
-		if writeJSON(filepath.Join(dir, name), map[string]string{"at": time.Now().UTC().Format(time.RFC3339Nano)}) != nil {
-			stop()
-		}
+	drained := func() {
+		_ = writeJSON(filepath.Join(dir, importDrained), map[string]string{"at": time.Now().UTC().Format(time.RFC3339Nano)})
 	}
-	drained := func() { mark(importDrained) }
 	if is.Format == transcript.FormatAsciicast {
 		src, e := os.Open(is.Source)
 		if e != nil {
@@ -198,39 +153,19 @@ func importRender(dir string) error {
 		defer src.Close()
 		return transcriptcast.NormalizeCast(ctx, src, fifo, drained)
 	}
-	cast, e := transcriptcast.Open(fifo, is.Style, is.Title)
+	src, e := transcript.Open(is.Source, transcript.Options{Format: is.Format, Thread: is.Thread})
 	if e != nil {
 		return e
 	}
-	limit := time.NewTimer(importReadLimit)
-	defer limit.Stop()
-	read := func() error {
-		if !limit.Stop() {
-			return errors.New("read too late")
-		}
-		if is.Follow && ctx.Err() == nil {
-			mark(importRead)
-		}
-		return nil
+	defer src.Close()
+	cast, e := transcriptcast.Open(fifo, is.Style, is.Title) // reading src may take long
+	if e != nil {
+		return e
 	}
-	done := make(chan error, 1)
-	go func() {
-		src, e := transcript.Open(is.Source, transcript.Options{Format: is.Format, Thread: is.Thread})
-		if e != nil {
-			done <- e
-			return
-		}
-		defer src.Close()
-		if is.Follow {
-			done <- transcriptcast.Follow(ctx, &firstRead{src, read}, cast, is.Style, is.Title, time.Second)
-		} else {
-			done <- transcriptcast.Render(ctx, &firstRead{src, read}, cast, is.Style, is.Title, drained)
-		}
-	}()
-	select {
-	case e = <-done:
-	case <-limit.C:
-		return fmt.Errorf("%s: not read within %s", is.Source, importReadLimit)
+	if is.Follow {
+		e = transcriptcast.Follow(ctx, src, cast, is.Style, is.Title, time.Second)
+	} else {
+		e = transcriptcast.Render(ctx, src, cast, is.Style, is.Title, drained)
 	}
 	if errors.Is(e, syscall.EPIPE) {
 		return fmt.Errorf("capture stopped reading: %w", e)
