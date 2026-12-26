@@ -166,7 +166,9 @@ type Capture struct {
 	finalWake chan struct{}
 	stats     atomic.Pointer[visualstore.Stats]
 
-	// Watchdog inputs: working, buffered and durable progress.
+	// Watchdog inputs: working, buffered and durable progress. commits counts a
+	// batch twice, in the store and acknowledged: a slow disk gets StallAge for
+	// each.
 	// buffered is set as soon as a line is received, so a received but not yet
 	// interpreted line is pending work. interpreting is set around every helper
 	// call, so a stall there is reported as a helper failure, not a backlog.
@@ -177,6 +179,7 @@ type Capture struct {
 	current, recorded castexport.Screen
 	uncommitted       int
 	committedAt       time.Time
+	pendingAt         time.Time // of the oldest line no commit covers
 	began, exited     bool
 	completed         bool
 
@@ -694,6 +697,9 @@ func (c *Capture) line(raw []byte) error {
 	if err != nil {
 		return fmt.Errorf("visual capture refused source line %d: %w", number, err)
 	}
+	if !c.buffered.Load() {
+		c.pendingAt = time.Now()
+	}
 	if c.flushEvery > 0 {
 		if err := c.logicalFlush(in.Point.At); err != nil {
 			return err
@@ -802,7 +808,10 @@ func (c *Capture) line(raw []byte) error {
 		}
 		return nil
 	}
-	if c.batchDue() {
+	// Nobody looks at the ticker inside a block, and a starved pipeline can take
+	// longer than StallAge for one block.
+	late := c.flushEvery == 0 && time.Since(c.pendingAt) >= c.limits.FlushAge
+	if late || c.batchDue() {
 		return c.commit(false)
 	}
 	return nil
@@ -883,6 +892,7 @@ func (c *Capture) commit(complete bool) error {
 		}
 		return fmt.Errorf("visual capture commit invariant: %w", err)
 	}
+	c.commits.Add(1)
 	if err := c.Err(); err != nil {
 		return err
 	}

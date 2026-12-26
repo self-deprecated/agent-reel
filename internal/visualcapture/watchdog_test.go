@@ -1,6 +1,8 @@
 package visualcapture
 
 import (
+	"fmt"
+	"path/filepath"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -116,27 +118,36 @@ func TestWatchdogDoesNotCountAFreeze(t *testing.T) {
 	}
 }
 
-// Records older than StallAge because nothing ran are committed by the next
-// flush, not refused. A stuck pipeline never gets to a flush; that is
-// TestSlowStorageBacklogIsNeverAcknowledged. The test owns the pipeline here.
-func TestFlushCommitsWorkOlderThanStallAge(t *testing.T) {
-	limits := testLimits()
-	limits.FlushAge, limits.StallAge = 10*time.Millisecond, 20*time.Millisecond
+// startByHand returns a capture whose pipeline the test runs itself, with the
+// header committed.
+func startByHand(t *testing.T, limits Limits) (*Capture, Config) {
+	t.Helper()
 	cfg := config(recordingDir(t), 1, limits)
 	c, err := newCapture(cfg, fakes(newFakeTerminal(20, 4), nil))
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer c.release()
-	for _, line := range []string{castHeader(20, 4), castEvent("0.5", "o", "pending")} {
-		if err := c.line([]byte(line)); err != nil {
-			t.Fatal(err)
-		}
+	t.Cleanup(c.release)
+	if err := c.line([]byte(castHeader(20, 4))); err != nil {
+		t.Fatal(err)
+	}
+	return c, cfg
+}
+
+// Records older than StallAge because nothing ran are committed by the next
+// flush, not refused. A stuck pipeline never gets to a flush; that is
+// TestSlowStorageBacklogIsNeverAcknowledged.
+func TestFlushCommitsWorkOlderThanStallAge(t *testing.T) {
+	limits := testLimits()
+	limits.StallAge = limits.FlushAge + time.Nanosecond
+	c, cfg := startByHand(t, limits)
+	if err := c.line([]byte(castEvent("0.5", "o", "pending"))); err != nil {
+		t.Fatal(err)
 	}
 	if st := c.store.Stats(); st.Pending == 0 {
 		t.Fatal("nothing pending")
 	}
-	time.Sleep(3 * limits.StallAge)
+	c.limits.FlushAge, c.limits.StallAge = time.Nanosecond, 2*time.Nanosecond
 	if err := c.flushDue(); err != nil {
 		t.Fatalf("old work refused: %v", err)
 	}
@@ -144,4 +155,39 @@ func TestFlushCommitsWorkOlderThanStallAge(t *testing.T) {
 		t.Fatalf("old work not committed: %+v", st)
 	}
 	matches(t, loadAck(t, cfg.Acknowledged), snapshot(t, cfg.Store))
+}
+
+// A block of lines that takes longer than FlushAge is committed on the way: the
+// ticker is only looked at between blocks.
+func TestSlowBlockCommitsWithoutTheTicker(t *testing.T) {
+	c, _ := startByHand(t, testLimits())
+	views := func(want int64) {
+		t.Helper()
+		if got := c.Stats().Views; got != want {
+			t.Fatalf("%d views committed, want %d", got, want)
+		}
+	}
+	for i, age := range []time.Duration{0, c.limits.FlushAge, 0} {
+		c.pendingAt = c.pendingAt.Add(-age)
+		if err := c.line([]byte(castEvent("0.5", "o", fmt.Sprint("line ", i)))); err != nil {
+			t.Fatal(err)
+		}
+		views([]int64{1, 3, 3}[i]) // the third line starts a new wait
+	}
+}
+
+// The store's commit is durable progress before the record is acknowledged.
+func TestStoreCommitCountsBeforeItsAcknowledgement(t *testing.T) {
+	c, _ := startByHand(t, testLimits())
+	if err := c.line([]byte(castEvent("0.5", "o", "pending"))); err != nil {
+		t.Fatal(err)
+	}
+	before := c.commits.Load()
+	c.cfg.Acknowledged = filepath.Join(t.TempDir(), "missing", AcknowledgedName)
+	if err := c.commit(false); storageStage(err) != "publish" {
+		t.Fatalf("unwritable acknowledged record: %v", err)
+	}
+	if got := c.commits.Load() - before; got != 1 {
+		t.Fatalf("progress counted %d times, want once for the store", got)
+	}
 }
