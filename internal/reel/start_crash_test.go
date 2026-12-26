@@ -4,6 +4,7 @@ package reel
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -29,12 +30,31 @@ func TestStartCrashStates(t *testing.T) {
 			}
 		}
 	}
+	// live holds the store files as Create left them: closing a store
+	// checkpoints its WAL into the database file and removes it.
+	var live map[string][]byte
+	restore := func(t *testing.T, f *visualFixture, name string) {
+		if len(live[name]) == 0 {
+			t.Fatalf("no saved %s", name)
+		}
+		if e := os.WriteFile(filepath.Join(f.dir, name), live[name], 0600); e != nil {
+			t.Fatal(e)
+		}
+	}
 	truncate := func(database string, size int64) func(*testing.T, *visualFixture) {
 		return func(t *testing.T, f *visualFixture) {
 			remove(database+"-wal", database+"-shm")(t, f)
 			if e := os.Truncate(filepath.Join(f.dir, database), size); e != nil {
 				t.Fatal(e)
 			}
+		}
+	}
+	// schemaLost leaves what the switch to WAL synced, without the schema that
+	// was only in the WAL.
+	schemaLost := func(database string) func(*testing.T, *visualFixture) {
+		return func(t *testing.T, f *visualFixture) {
+			remove(database+"-wal", database+"-shm")(t, f)
+			restore(t, f, database)
 		}
 	}
 	const (
@@ -57,14 +77,18 @@ func TestStartCrashStates(t *testing.T) {
 		{"no activity store", remove(activityIndexDir, visualcapture.AcknowledgedName, visualcapture.StoreDirName)},
 		{"activity directory only", remove(activityDB, activityDB+"-wal", activityDB+"-shm", activityIndexDir+"/"+activitystore.AcknowledgedName, visualcapture.AcknowledgedName, visualcapture.StoreDirName)},
 		{"activity database empty", truncate(activityDB, 0)},
-		{"activity schema lost", truncate(activityDB, 4096)},
+		{"activity schema lost", schemaLost(activityDB)},
+		{"activity WAL without its database", func(t *testing.T, f *visualFixture) {
+			remove(activityDB, activityDB+"-shm", activityIndexDir+"/"+activitystore.AcknowledgedName, visualcapture.AcknowledgedName, visualcapture.StoreDirName)(t, f)
+			restore(t, f, activityDB+"-wal")
+		}},
 		{"activity watermark lost", remove(activityIndexDir + "/" + activitystore.AcknowledgedName)},
 		{"no visual store", remove(visualcapture.AcknowledgedName, visualcapture.StoreDirName)},
 		{"acknowledged record only", remove(visualcapture.StoreDirName)},
 		{"visual directory without its record", remove(visualcapture.AcknowledgedName, visualDB, visualDB+"-wal", visualDB+"-shm")},
 		{"visual directory only", remove(visualDB, visualDB+"-wal", visualDB+"-shm")},
 		{"visual database empty", truncate(visualDB, 0)},
-		{"visual schema lost", truncate(visualDB, 4096)},
+		{"visual schema lost", schemaLost(visualDB)},
 	} {
 		for _, segment := range []bool{false, true} {
 			name := c.name + "/before the segment"
@@ -88,10 +112,14 @@ func TestStartCrashStates(t *testing.T) {
 				if e != nil {
 					t.Fatal(e)
 				}
-				if e = a.Close(); e != nil {
-					t.Fatal(e)
+				v := f.create(t)
+				live = map[string][]byte{}
+				for _, name := range []string{activityDB, activityDB + "-wal", visualDB} {
+					if live[name], e = os.ReadFile(filepath.Join(f.dir, name)); e != nil {
+						t.Fatal(e)
+					}
 				}
-				if e = f.create(t).Close(); e != nil {
+				if e = errors.Join(a.Close(), v.Close()); e != nil {
 					t.Fatal(e)
 				}
 				c.lose(t, f)

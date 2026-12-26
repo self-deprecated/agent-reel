@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -136,5 +137,28 @@ func TestCreatePowerLoss(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// TestCreateRefusesWidenedFiles: SQLite creates the -wal and -shm files while
+// the schema is written, so only a check after that commit can see their modes.
+func TestCreateRefusesWidenedFiles(t *testing.T) {
+	for _, suffix := range []string{"-wal", "-shm"} {
+		t.Run(suffix, func(t *testing.T) {
+			dir := storeDir(t)
+			s, err := createStore(dir, identity(), func(point string) error {
+				if point == "create-commit" {
+					return os.Chmod(filepath.Join(dir, DatabaseName+suffix), 0644)
+				}
+				return nil
+			})
+			if err == nil {
+				_ = s.Close()
+				t.Fatal("Create returned a store with a world-readable file")
+			}
+			if !strings.Contains(err.Error(), DatabaseName+suffix+" is mode 0644, not 0600") {
+				t.Fatalf("refused for another reason: %v", err)
+			}
+		})
 	}
 }

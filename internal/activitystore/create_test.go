@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -76,5 +77,32 @@ func TestCreateSyncsTheDatabaseFileOnce(t *testing.T) {
 	}
 	if now, err := os.ReadFile(filepath.Join(dir, DatabaseName)); err != nil || string(now) != string(converted) || len(converted) != 4096 {
 		t.Fatalf("the database file changed after its sync: %d then %d bytes (%v)", len(converted), len(now), err)
+	}
+}
+
+// TestCreateRefusesWidenedFiles: SQLite creates the -wal and -shm files while
+// the schema is written, so only a check after that commit can see their modes.
+// The refused store never gets a watermark.
+func TestCreateRefusesWidenedFiles(t *testing.T) {
+	for _, suffix := range []string{"-wal", "-shm"} {
+		t.Run(suffix, func(t *testing.T) {
+			dir := storeDir(t)
+			s, err := createStore(dir, identity(), func(point string) error {
+				if point == "create-commit" {
+					return os.Chmod(filepath.Join(dir, DatabaseName+suffix), 0644)
+				}
+				return nil
+			})
+			if err == nil {
+				_ = s.Close()
+				t.Fatal("Create returned a store with a world-readable file")
+			}
+			if !strings.Contains(err.Error(), DatabaseName+suffix+" is mode 0644, not 0600") {
+				t.Fatalf("refused for another reason: %v", err)
+			}
+			if _, err := os.Lstat(filepath.Join(dir, AcknowledgedName)); !os.IsNotExist(err) {
+				t.Fatalf("the refused store has a watermark: %v", err)
+			}
+		})
 	}
 }

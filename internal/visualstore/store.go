@@ -215,8 +215,9 @@ func newStore(dir string, mode openMode) (*Store, error) {
 		_ = db.Close()
 		return nil, createFailure(err)
 	}
-	// The -wal and -shm files exist now; re-check that SQLite created them with
-	// the database file's private mode rather than a umask-dependent one.
+	// Opening an existing store has created its -wal and -shm files; re-check
+	// that SQLite gave them the database file's private mode rather than a
+	// umask-dependent one. A new store has neither yet: initialize checks it.
 	if err := verifyPrivate(dir); err != nil {
 		_ = db.Close()
 		return nil, createFailure(err)
@@ -268,8 +269,16 @@ func (s *Store) initialize(identity archive.Identity) error {
 	if err := tx.Commit(); err != nil {
 		return createFailure(err)
 	}
+	if err := s.fault("create-commit"); err != nil {
+		return createFailure(err)
+	}
+	// The -wal and -shm files exist only now; check that SQLite created them
+	// with the database file's private mode rather than a umask-dependent one.
+	if err := verifyPrivate(s.dir); err != nil {
+		return createFailure(err)
+	}
 	s.identity = identity
-	return createFailure(s.fault("create-commit"))
+	return nil
 }
 
 func (s *Store) resume() error {

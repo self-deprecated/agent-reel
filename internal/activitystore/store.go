@@ -124,11 +124,6 @@ func (s *Store) initialize() error {
 	if err := verifyDurability(s.db); err != nil {
 		return createFailure(err)
 	}
-	// The -wal and -shm files exist now; re-check that SQLite created them with
-	// the database file's private mode rather than a umask-dependent one.
-	if err := verifyPrivate(s.dir); err != nil {
-		return createFailure(err)
-	}
 	tx, err := s.db.Begin()
 	if err != nil {
 		return createFailure(err)
@@ -158,6 +153,12 @@ func (s *Store) initialize() error {
 		return createFailure(err)
 	}
 	if err := s.fault("create-commit"); err != nil {
+		return createFailure(err)
+	}
+	// The -wal and -shm files exist only now; check that SQLite created them
+	// with the database file's private mode rather than a umask-dependent one,
+	// before the watermark makes this a store.
+	if err := verifyPrivate(s.dir); err != nil {
 		return createFailure(err)
 	}
 	// The lookup connection is read-only and sees only committed rows. Opening
