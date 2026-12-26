@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -305,7 +306,13 @@ func openStore(cfg Config, f factories) (writer, *visualstore.Reader, error) {
 	}
 	switch {
 	case !haveAck && !haveStore:
-		if err := WriteAcknowledged(cfg.Acknowledged, initialAcknowledged()); err != nil {
+		// Creating the store syncs its parent directory before it writes any
+		// content; a record in that same directory needs no sync of its own.
+		write := WriteAcknowledged
+		if filepath.Dir(cfg.Acknowledged) == filepath.Dir(cfg.Store) {
+			write = replaceAcknowledged
+		}
+		if err := write(cfg.Acknowledged, initialAcknowledged()); err != nil {
 			return nil, nil, createFailure(fmt.Errorf("visual acknowledged record: %w", err))
 		}
 		w, err := f.create(cfg.Store, cfg.Identity)

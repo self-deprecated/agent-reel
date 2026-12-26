@@ -45,6 +45,15 @@ type Store struct {
 //	after-commit        COMMIT returned; nothing else has run
 //	before-acknowledge  privacy and checkpoint are done; the watermark file
 //	                    still names the previous batch
+//
+// and, while Create runs:
+//
+//	create-directory    the store directory exists and is empty
+//	create-file         the database file exists and is empty
+//	create-wal          the file is a WAL database without a schema
+//	create-schema       the schema transaction is written; COMMIT has not run
+//	create-commit       COMMIT returned; there is no watermark file yet
+//	create-acknowledge  the watermark file exists; the owner has not been told
 func (s *Store) fault(point string) error {
 	if s.hook == nil {
 		return nil
@@ -60,10 +69,20 @@ func (s *Store) fault(point string) error {
 // returns, the stamped identity is re-read through a read-only connection and
 // the acknowledged watermark for zero rows is published.
 //
+// When it returns, the whole store is durable: SQLite syncs the database file
+// when it becomes a WAL database and the -wal file when the schema commits;
+// publishing the watermark syncs the store directory, which holds every name. A
+// crash before that leaves a directory every later open or load refuses.
+//
 // identity.Segment is ignored: activity belongs to the logical recording and is
 // admitted with or without a live segment. Every failure is an
 // archive.StorageError with Stage "create".
 func Create(dir string, identity archive.Identity) (*Store, error) {
+	return createStore(dir, identity, nil)
+}
+
+func createStore(dir string, identity archive.Identity, hook func(point string) error) (*Store, error) {
+	fault := (&Store{hook: hook}).fault
 	if identity.Recording == "" || identity.Backend == "" || identity.Instance == "" {
 		return nil, createFailure(fmt.Errorf("activity store identity is incomplete"))
 	}
@@ -71,7 +90,7 @@ func Create(dir string, identity archive.Identity) (*Store, error) {
 	if err := os.Mkdir(dir, 0700); err != nil {
 		return nil, createFailure(err)
 	}
-	if err := syncDir(filepath.Dir(dir)); err != nil {
+	if err := errors.Join(syncDir(filepath.Dir(dir)), fault("create-directory")); err != nil {
 		return nil, createFailure(err)
 	}
 	path := filepath.Join(dir, DatabaseName)
@@ -79,7 +98,8 @@ func Create(dir string, identity archive.Identity) (*Store, error) {
 	if err != nil {
 		return nil, createFailure(err)
 	}
-	if err := errors.Join(f.Sync(), f.Close(), syncDir(dir)); err != nil {
+	// The conversion to WAL syncs the file, publishing the watermark its name.
+	if err := errors.Join(f.Close(), fault("create-file")); err != nil {
 		return nil, createFailure(err)
 	}
 	if err := verifyPrivate(dir); err != nil {
@@ -89,7 +109,7 @@ func Create(dir string, identity archive.Identity) (*Store, error) {
 	if err != nil {
 		return nil, createFailure(err)
 	}
-	s := &Store{dir: dir, db: db, identity: identity, lastChain: chainSeed, committedChain: chainSeed}
+	s := &Store{dir: dir, db: db, identity: identity, lastChain: chainSeed, committedChain: chainSeed, hook: hook}
 	if err := s.initialize(); err != nil {
 		_ = s.Close()
 		return nil, err
@@ -98,6 +118,9 @@ func Create(dir string, identity archive.Identity) (*Store, error) {
 }
 
 func (s *Store) initialize() error {
+	if err := s.fault("create-wal"); err != nil {
+		return createFailure(err)
+	}
 	if err := verifyDurability(s.db); err != nil {
 		return createFailure(err)
 	}
@@ -111,7 +134,7 @@ func (s *Store) initialize() error {
 		return createFailure(err)
 	}
 	defer func() { _ = tx.Rollback() }()
-	if _, err := tx.Exec(schemaSQL); err != nil {
+	if _, err := tx.Exec(identitySQL + schemaSQL); err != nil {
 		return createFailure(err)
 	}
 	for _, kv := range [][2]string{
@@ -128,7 +151,13 @@ func (s *Store) initialize() error {
 	if _, err := tx.Exec(`INSERT INTO progress(id, seq, chain, logical_bytes) VALUES(1, 0, ?, 0)`, chainSeed); err != nil {
 		return createFailure(err)
 	}
+	if err := s.fault("create-schema"); err != nil {
+		return createFailure(err)
+	}
 	if err := tx.Commit(); err != nil {
+		return createFailure(err)
+	}
+	if err := s.fault("create-commit"); err != nil {
 		return createFailure(err)
 	}
 	// The lookup connection is read-only and sees only committed rows. Opening
@@ -143,7 +172,7 @@ func (s *Store) initialize() error {
 	if err := writeAcknowledged(s.dir, 0, chainSeed); err != nil {
 		return createFailure(err)
 	}
-	return createFailure(verifyPrivate(s.dir))
+	return createFailure(errors.Join(verifyPrivate(s.dir), s.fault("create-acknowledge")))
 }
 
 // Identity is the logical recording this store belongs to. Segment is always
