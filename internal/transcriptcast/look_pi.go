@@ -273,7 +273,7 @@ func (l *piLook) chrome(th *thread, now time.Time, w int) []line {
 	if th.s.Branch != "" {
 		pwd += " (" + th.s.Branch + ")"
 	}
-	t := th.totals()
+	t := th.sum
 	var stats []string
 	for _, p := range []struct {
 		prefix string
