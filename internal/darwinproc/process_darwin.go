@@ -66,7 +66,24 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-func Listener(pid int) (uint16, uint64, error) {
+// listenerScans bounds how often Listener scans the process's descriptors
+// because one closed during a scan.
+const listenerScans = 10
+
+// Listener returns the port and socket generation of the process's one IPv4
+// loopback listener. A recorder closes a descriptor whenever a viewer leaves; a
+// scan that meets one already closed (EBADF) proves nothing and is taken again.
+// Only a scan that inspected every listed socket counts.
+func Listener(pid int) (port uint16, generation uint64, err error) {
+	for range listenerScans {
+		if port, generation, err = scanListener(pid); err != syscall.EBADF {
+			break
+		}
+	}
+	return port, generation, err
+}
+
+func scanListener(pid int) (uint16, uint64, error) {
 	var port C.ushort
 	var generation C.ulonglong
 	if e := C.listener(C.int(pid), &port, &generation); e != 0 {
