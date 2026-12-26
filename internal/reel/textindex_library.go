@@ -102,14 +102,28 @@ var errIndexNotSealed = errors.New("not sealed yet: only sealed recordings are i
 // sealedIndexKey locates recording id and reads its sealed envelope (bounded
 // metadata only) for the digest.
 func sealedIndexKey(ctx context.Context, root, id string) (sealedIndexSource, error) {
-	loc, err := libraryLocate(root, id, newLibraryGuard(ctx))
+	return sealedIndexKeyCached(root, id, newLibraryGuard(ctx), nil)
+}
+
+// sealedIndexKeyCached is sealedIndexKey under the caller's guard. keys, when
+// set, retains the keys of unchanged sealed files; the recording is located
+// again on every call.
+func sealedIndexKeyCached(root, id string, g *libraryGuard, keys *sealedCache[sealedIndexSource]) (sealedIndexSource, error) {
+	loc, err := libraryLocate(root, id, g)
 	if err != nil {
 		return sealedIndexSource{}, err
 	}
 	if loc.Kind != "sealed" {
 		return sealedIndexSource{}, errIndexNotSealed
 	}
-	f, err := seal.Open(loc.Path)
+	return keys.load(id, loc.Path, func() (sealedIndexSource, int, error) {
+		src, err := readSealedIndexKey(loc.Path, id)
+		return src, len(src.id) + len(src.path) + len(src.digest) + len(src.sealedAt), err
+	})
+}
+
+func readSealedIndexKey(path, id string) (sealedIndexSource, error) {
+	f, err := seal.Open(path)
 	if err != nil {
 		return sealedIndexSource{}, err
 	}
@@ -117,7 +131,7 @@ func sealedIndexKey(ctx context.Context, root, id string) (sealedIndexSource, er
 	if f.Manifest.Recording != id {
 		return sealedIndexSource{}, fmt.Errorf("sealed recording identity mismatch")
 	}
-	return sealedIndexSource{id: id, path: loc.Path, digest: textindex.DigestHex(f.Digest), sealedAt: f.Manifest.SealedAt, activity: !f.Manifest.Activity.Absent}, nil
+	return sealedIndexSource{id: id, path: path, digest: textindex.DigestHex(f.Digest), sealedAt: f.Manifest.SealedAt, activity: !f.Manifest.Activity.Absent}, nil
 }
 
 // buildSealedIndex (re)builds the index of one sealed recording.
@@ -196,9 +210,11 @@ func ensureRecordingIndex(ctx context.Context, root, id string, force bool) inde
 }
 
 // librarySealedIDs lists the library's sealed recordings, newest seal first
-// (ties by ID), each with its index key. Unreadable ones are reported.
-func librarySealedIDs(ctx context.Context, root string) (sealed []sealedIndexSource, live []string, failed []indexReport, err error) {
-	names, _, _, err := libraryNames(root, newLibraryGuard(ctx))
+// (ties by ID), each with its index key. Unreadable ones are reported. One
+// listing of the root serves every lookup: with a custom seal name each would
+// otherwise read the whole directory again.
+func librarySealedIDs(ctx context.Context, root string, g *libraryGuard, keys *sealedCache[sealedIndexSource]) (sealed []sealedIndexSource, live []string, failed []indexReport, err error) {
+	names, _, _, err := libraryNames(root, g)
 	if err != nil {
 		return nil, nil, nil, err
 	}
@@ -211,7 +227,7 @@ func librarySealedIDs(ctx context.Context, root string) (sealed []sealedIndexSou
 		if err := ctx.Err(); err != nil {
 			return nil, nil, nil, err
 		}
-		src, e := sealedIndexKey(ctx, root, id)
+		src, e := sealedIndexKeyCached(root, id, g, keys)
 		switch {
 		case errors.Is(e, errIndexNotSealed):
 			live = append(live, id)
@@ -260,6 +276,12 @@ type indexPolicy func(ctx context.Context, src sealedIndexSource) (status string
 // searchLibrary searches recording id, or every sealed recording when id is
 // empty, under a total hit limit.
 func searchLibrary(ctx context.Context, root, id string, q textindex.Query, policy indexPolicy) (searchReport, error) {
+	return searchLibraryCached(ctx, root, id, q, policy, nil)
+}
+
+// searchLibraryCached is searchLibrary with the index keys a library server
+// retains between searches.
+func searchLibraryCached(ctx context.Context, root, id string, q textindex.Query, policy indexPolicy, keys *sealedCache[sealedIndexSource]) (searchReport, error) {
 	text, err := textindex.NormalizeQuery(q.Text)
 	if err != nil {
 		return searchReport{}, err
@@ -272,9 +294,10 @@ func searchLibrary(ctx context.Context, root, id string, q textindex.Query, poli
 		return searchReport{}, fmt.Errorf("search limit must be 1..%d", textindex.LimitMax)
 	}
 	report := searchReport{Query: text, Fuzzy: q.Fuzzy, Limit: q.Limit, Hits: []textindex.Hit{}, Recordings: []searchRecording{}}
+	listing := newLibraryGuard(ctx)
 	var sources []sealedIndexSource
 	if id != "" {
-		src, e := sealedIndexKey(ctx, root, id)
+		src, e := sealedIndexKeyCached(root, id, listing, keys)
 		if errors.Is(e, errIndexNotSealed) {
 			report.Recordings = append(report.Recordings, searchRecording{Recording: id, Status: indexLive, Reason: e.Error()})
 			return report, nil
@@ -284,7 +307,7 @@ func searchLibrary(ctx context.Context, root, id string, q textindex.Query, poli
 		}
 		sources = []sealedIndexSource{src}
 	} else {
-		sealed, live, failed, e := librarySealedIDs(ctx, root)
+		sealed, live, failed, e := librarySealedIDs(ctx, root, listing, keys)
 		if e != nil {
 			return searchReport{}, e
 		}
@@ -350,7 +373,9 @@ func searchLibrary(ctx context.Context, root, id string, q textindex.Query, poli
 		}
 		row.Hits = len(hits)
 		if len(hits) > 0 {
-			if state, _, se := libraryState(root, src.id, newLibraryGuard(ctx)); se == nil {
+			g := newLibraryGuard(ctx)
+			g.rootEntries, g.sealRegexps = listing.rootEntries, listing.sealRegexps
+			if state, _, se := libraryState(root, src.id, g); se == nil {
 				v := librarySummary(state)
 				if v.Target != nil {
 					row.Session = v.Target.Name
@@ -392,15 +417,24 @@ type libraryIndexer struct {
 	ctx    context.Context
 	cancel context.CancelFunc
 	done   chan struct{}
+	// keys outlives the searches: each one proves a sealed file unchanged
+	// instead of authenticating it again.
+	keys *sealedCache[sealedIndexSource]
 	// onBuilt runs after each build attempt (tests only).
 	onBuilt func(id string, err error)
 }
 
 const indexerQueueMax = 256
 
+// Bounds of the index keys one library server retains.
+const (
+	sealedKeysMax     = libraryEntriesMax
+	sealedKeysMaxSize = 8 << 20
+)
+
 func newLibraryIndexer(root string) *libraryIndexer {
 	ctx, cancel := context.WithCancel(context.Background())
-	x := &libraryIndexer{root: root, queued: map[string]bool{}, failed: map[string]string{}, queue: make(chan sealedIndexSource, indexerQueueMax), ctx: ctx, cancel: cancel, done: make(chan struct{})}
+	x := &libraryIndexer{root: root, queued: map[string]bool{}, failed: map[string]string{}, queue: make(chan sealedIndexSource, indexerQueueMax), ctx: ctx, cancel: cancel, done: make(chan struct{}), keys: newSealedCache[sealedIndexSource](sealedKeysMax, sealedKeysMaxSize)}
 	go x.run()
 	return x
 }
