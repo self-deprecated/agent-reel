@@ -325,6 +325,11 @@ a.mark-row:hover { background: var(--surface-2); color: var(--fg); }
 html.reel-follow .player-document div.ap-player div.ap-control-bar, html.reel-follow .player-document .reel-extras { display: none; }
 .player-document .reel-follow-strip { position: fixed; left: 0; right: 0; bottom: 0; z-index: 40; height: 24px; display: none; align-items: center; padding: 0 10px; background: var(--term-bar); color: var(--term-fg); font: 12px var(--sans); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 html.reel-follow .player-document .reel-follow-strip { display: flex; }
+/* A recording can have thousands of ticks. The player's own box-sizing: inherit
+   takes Chromium time quadratic in their number; this is the same value (the
+   bar's), stated. A tooltip is laid out only under the pointer. */
+.player-document div.ap-player div.ap-control-bar * { box-sizing: border-box; }
+.player-document span.ap-marker-container:not(:hover) span.ap-tooltip { display: none; }
 /* Timeline ticks: the official player's own markers, tagged by who (Go labels
    activity marks You / Agent / Tool; player-adapter copies that to data-who). */
 .player-document span.ap-marker-container span.ap-marker { top: 18px; bottom: 18px; left: 8px; right: 8px; border-radius: 50%; background-color: var(--term-muted); }
