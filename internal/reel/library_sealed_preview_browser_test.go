@@ -9,11 +9,16 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/chromedp/chromedp"
+
+	"github.com/self-deprecated/agent-reel/internal/activitystore"
+	"github.com/self-deprecated/agent-reel/internal/seal"
+	"github.com/self-deprecated/agent-reel/internal/visualstore"
 )
 
 // A sealed card is painted once: these tests count its preview requests while
@@ -234,5 +239,103 @@ func TestBrowserSealedPreviewLiveCardGetsFinalStill(t *testing.T) {
 		if got := g.stills(r.id); got != before[i] {
 			t.Fatalf("sealed card %s kept refreshing: %d -> %d", r.id[:4], before[i], got)
 		}
+	}
+}
+
+// sealedPreviewFile seals a recording of id, showing text, in a library of its
+// own and returns the file.
+func sealedPreviewFile(t *testing.T, id, text, status string) string {
+	t.Helper()
+	g := newVisualGUIState(t, State{ID: id, Target: fakeTarget("sealed-" + id[:4]), Status: status})
+	g.begin(1, 80, 24)
+	g.view(0, visualGUIText(text))
+	g.completeAt(1)
+	g.acknowledge()
+	g.state.Suppressed = true
+	g.saveState()
+	g.closeWriter()
+	path := filepath.Join(g.root, id+".areel")
+	opts := seal.Options{Limits: visualstore.DefaultLimits(), ActivityLimits: activitystore.DefaultLimits(), Sealer: "test"}
+	if status == "interrupted" {
+		opts.Kind = seal.KindInterrupted
+		opts.Recovery = seal.RecoveryInput{SourceStatus: "recording", RecoveredAt: time.Now(), Recoverer: "test"}
+	}
+	if _, e := seal.Seal(context.Background(), seal.Source{RecordingDir: g.dir}, seal.Destination{Path: path}, opts); e != nil {
+		t.Fatal(e)
+	}
+	return path
+}
+
+// A card on show that stops being sealed and stopped refreshes again, under
+// the same preview URL: its sealed file is deleted beside the retained source,
+// or replaced by an interrupted one, also while the card is being painted.
+func TestBrowserSealedPreviewResumesWhenNoLongerFinal(t *testing.T) {
+	for _, test := range []struct {
+		name               string
+		interrupted, paint bool
+	}{{name: "deleted"}, {name: "interrupted", interrupted: true}, {name: "deleted during a paint", paint: true}} {
+		t.Run(test.name, func(t *testing.T) {
+			g := sealedPreviewWitness(t)
+			id := strings.Repeat("a", 32)
+			source := addVisualGUI(t, g.root, State{ID: id, Target: fakeTarget("sealed-" + id[:4]), Status: "stopped"})
+			source.begin(1, 80, 24)
+			source.view(0, visualGUIText("NEXT-STILL"))
+			source.completeAt(1)
+			source.acknowledge()
+			path := filepath.Join(g.root, id+".areel")
+			if e := os.Rename(sealedPreviewFile(t, id, "SEALED-STILL", "stopped"), path); e != nil {
+				t.Fatal(e)
+			}
+			gate := make(chan struct{})
+			release := sync.OnceFunc(func() { close(gate) })
+			t.Cleanup(release)
+			if !test.paint {
+				release()
+			}
+			base := g.serve(func(w http.ResponseWriter, r *http.Request) bool {
+				if r.URL.Path == "/api/recordings/"+id+"/preview-durable" {
+					select {
+					case <-gate:
+					case <-r.Context().Done():
+						return true
+					}
+				}
+				return false
+			})
+			ctx, card := libraryBrowser(t), visualCard(id)
+			runBrowser(t, ctx, previewSafetyScript(sealedPreviewClock), chromedp.Navigate(base))
+			if test.paint {
+				runBrowser(t, ctx, chromedp.Poll(card+`?.dataset.previewState==='loading'`, nil, chromedp.WithPollingTimeout(15*time.Second)))
+			} else {
+				runBrowser(t, ctx, sealedPreviewShows(id, "SEALED-STILL"))
+				g.refreshes(ctx, 1)
+				before := g.stills(id)
+				g.refreshes(ctx, 1)
+				if got := g.stills(id); got != before {
+					t.Fatalf("sealed card kept refreshing: %d -> %d", before, got)
+				}
+			}
+			var e error
+			if test.interrupted {
+				e = os.Rename(sealedPreviewFile(t, id, "NEXT-STILL", "interrupted"), path)
+			} else {
+				e = os.Remove(path)
+			}
+			if e != nil {
+				t.Fatal(e)
+			}
+			// Sorting reads the catalog again now, within the paint's deadline.
+			g.h.catalog.Invalidate()
+			runBrowser(t, ctx, chromedp.Evaluate(`(()=>{const s=document.querySelector('select[name=sort]');s.value='oldest';s.dispatchEvent(new Event('change',{bubbles:true}));return true})()`, nil),
+				chromedp.Poll(card+`?.dataset.previewUrl.endsWith('/preview-durable') && !`+card+`.hasAttribute('data-preview-sealed')`, nil, chromedp.WithPollingTimeout(15*time.Second)))
+			release()
+			g.refreshes(ctx, 2)
+			before := g.stills(id)
+			g.refreshes(ctx, 2)
+			if got := g.stills(id); got <= before {
+				t.Fatalf("card is no longer final but stays frozen after %d fetches", got)
+			}
+			runBrowser(t, ctx, sealedPreviewShows(id, "NEXT-STILL"))
+		})
 	}
 }

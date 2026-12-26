@@ -218,7 +218,12 @@ async function refreshCatalog(force = false) {
           if(active?.card===beforePreview){active.controller.abort();if(active.frame)retireRenderer();}
           beforePreview.replaceWith(afterPreview);
           if(afterPreview.dataset.previewUrl) observer.observe(afterPreview);
-        } else beforePreview.toggleAttribute('data-preview-sealed',afterPreview.hasAttribute('data-preview-sealed'));
+        } else if (beforePreview.hasAttribute('data-preview-sealed')!==afterPreview.hasAttribute('data-preview-sealed')) {
+          // Another file, or none, now stands behind the same URL: neither the
+          // still on show nor one being painted settles this card.
+          beforePreview.toggleAttribute('data-preview-sealed');settled.delete(beforePreview);
+          if(active?.card===beforePreview) active.sealedAt=NaN;
+        }
         for (const selector of ['.card-badges','.card-body']) {
           const before=previous.querySelector(selector), after=card.querySelector(selector);
           if (before && after && before.outerHTML!==after.outerHTML) before.replaceWith(after);
