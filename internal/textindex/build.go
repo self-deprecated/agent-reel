@@ -24,8 +24,9 @@ import (
 // Builder names the code that built an index (stored in meta, informational).
 const Builder = "areel-textindex/1"
 
-// viewPage bounds one walk step: the views read at once, and with them the
-// screens and new rows decoded together.
+// viewPage bounds one walk step: the views whose screens and new rows are
+// decoded together. Views are read visualstore.MaxPage at a time, because each
+// read authenticates a whole view block, however few of its views it returns.
 const viewPage = 512
 
 // activityTextMax bounds the indexed text of one activity row, in runes.
@@ -274,17 +275,22 @@ func (w *walker) walkViews(ctx context.Context) error {
 		var from int64 = 1
 		var prevScreen int64 = -1
 		var lastHold visualtime.Time
+		var page []visualstore.ViewRecord
 		for {
 			if err := ctx.Err(); err != nil {
 				return err
 			}
-			views, err := w.src.Visual.Views(ctx, sel, info.Segment, from, viewPage)
-			if err != nil {
-				return err
+			if len(page) == 0 {
+				if page, err = w.src.Visual.Views(ctx, sel, info.Segment, from, visualstore.MaxPage); err != nil {
+					return err
+				}
+				if len(page) == 0 {
+					break
+				}
+				from = page[len(page)-1].Seq + 1
 			}
-			if len(views) == 0 {
-				break
-			}
+			views := page[:min(viewPage, len(page))]
+			page = page[len(views):]
 			cells, err := w.prefetch(ctx, views, prevScreen)
 			if err != nil {
 				return err
@@ -338,7 +344,6 @@ func (w *walker) walkViews(ctx context.Context) error {
 				}
 				visible, next = next, visible
 			}
-			from = views[len(views)-1].Seq + 1
 		}
 		for rid := range visible {
 			w.closeSpan(rid, lastHold)

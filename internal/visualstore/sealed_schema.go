@@ -276,5 +276,6 @@ func OpenSealed(path string) (*Reader, error) {
 		return fail(err)
 	}
 	r.content = newChunkContent()
+	r.verified = newVerifiedRows(verifiedRowBytes)
 	return r, nil
 }
