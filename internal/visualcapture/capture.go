@@ -163,6 +163,8 @@ type Capture struct {
 	failOnce     sync.Once
 
 	output    atomic.Bool
+	lines     atomic.Int64 // source lines received
+	view      atomic.Pointer[castexport.Screen]
 	final     atomic.Bool
 	finalWake chan struct{}
 	stats     atomic.Pointer[visualstore.Stats]
@@ -429,6 +431,19 @@ func (c *Capture) Err() error {
 
 // OutputObserved is true once the first "o" line has been validated.
 func (c *Capture) OutputObserved() bool { return c.output.Load() }
+
+// Lines counts the source lines received. With View it tells a poller whether
+// anything happened since it last looked.
+func (c *Capture) Lines() int64 { return c.lines.Load() }
+
+// View is the last recorded screen, durable or not; it is empty before the
+// first. Callers must not change its cells.
+func (c *Capture) View() castexport.Screen {
+	if s := c.view.Load(); s != nil {
+		return *s
+	}
+	return castexport.Screen{}
+}
 
 // Stats is the snapshot published after the last acknowledged commit (or the
 // store's state when New returned). It is goroutine-safe and never an estimate.
@@ -715,6 +730,7 @@ func (c *Capture) line(raw []byte) error {
 	// A received line is pending work until a commit covers it, including
 	// while the helper interprets it.
 	c.buffered.Store(true)
+	c.lines.Add(1)
 	segment := c.cfg.Segment
 	changed := false
 	switch in.Kind {
@@ -850,6 +866,7 @@ func (c *Capture) record(point visualtime.Point, screen castexport.Screen) (bool
 	}
 	if ok {
 		c.recorded = screen
+		c.view.Store(&screen)
 		c.uncommitted++
 	}
 	return ok, nil

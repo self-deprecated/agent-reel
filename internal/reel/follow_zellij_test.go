@@ -146,6 +146,7 @@ func TestZellijFollowsClientResize(t *testing.T) {
 		large = g
 		return err == nil && g.Columns > 90
 	})
+	focusPane(t, z, target)
 	// A right-aligned marker beyond column 90 shows only in a full-size render.
 	write := exec.Command("zellij", "--session", name, "action", "write-chars", "clear; printf '%110s\\n' FOLLOWMARK\n")
 	if out, err := write.CombinedOutput(); err != nil {
@@ -173,9 +174,6 @@ func TestZellijFollowsClientResize(t *testing.T) {
 	if g := observer.Observation().Geometry; g != large {
 		t.Fatalf("started at %+v, session is %+v", g, large)
 	}
-	following := func(g Geometry) func() bool {
-		return func() bool { f := observer.Observation().Follow; return f != nil && f.Current == g }
-	}
 	time.Sleep(time.Second)
 
 	laptop := attachZellijClient(t, 90, 30, "attach", name)
@@ -185,7 +183,7 @@ func TestZellijFollowsClientResize(t *testing.T) {
 		small = g
 		return err == nil && g.Columns < large.Columns && g.Rows < large.Rows
 	})
-	waitFor(t, "the recording to follow the shrink", 10*time.Second, following(small))
+	waitFollowed(t, observer, small, 4*followFallback)
 	time.Sleep(time.Second)
 
 	laptop.detach()
@@ -193,7 +191,7 @@ func TestZellijFollowsClientResize(t *testing.T) {
 		g, err := observe()
 		return err == nil && g == large
 	})
-	waitFor(t, "the recording to follow the growth", 10*time.Second, following(large))
+	waitFollowed(t, observer, large, 4*followFallback)
 	time.Sleep(2 * time.Second)
 
 	follow := observer.Observation().Follow
@@ -381,6 +379,86 @@ func TestZellijFollowHoldsWithoutClient(t *testing.T) {
 	if want := fmt.Sprintf("%dx%d", next.Columns, next.Rows); strings.Join(resizes, ",") != want {
 		t.Fatalf("resize events %v, want only %s", resizes, want)
 	}
+}
+
+// bareZellij is throwawayZellij with one client on a session without frames or
+// bars, whose only pane runs command (a layout's pane block).
+func bareZellij(t *testing.T, g Geometry, command string) (*Zellij, Target, *zellijClient) {
+	t.Helper()
+	z, name := throwawayZellij(t)
+	config := filepath.Join(os.Getenv("XDG_CONFIG_HOME"), "zellij")
+	layout := filepath.Join(config, "bare.kdl")
+	for path, text := range map[string]string{
+		layout:                              "layout {\n    pane " + command + "\n}\n",
+		filepath.Join(config, "config.kdl"): "session_serialization false\nshow_startup_tips false\nshow_release_notes false\npane_frames false\n",
+	} {
+		if err := os.WriteFile(path, []byte(text), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	client := attachZellijClient(t, g.Columns, g.Rows, "--session", name, "--new-session-with-layout", layout)
+	target, err := z.Resolve(context.Background(), name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	focusPane(t, z, target)
+	return z, target, client
+}
+
+// focusPane closes the floating pane with which Zellij greets a new user, and
+// which would take whatever a test types, until a terminal pane has the focus.
+func focusPane(t *testing.T, z *Zellij, target Target) {
+	t.Helper()
+	quiet := 0
+	waitFor(t, "a terminal pane to have the focus", 40*time.Second, func() bool {
+		clients, _ := z.query(context.Background(), target, "list-clients")
+		switch {
+		case strings.Contains(string(clients), "zellij:"):
+			_, _ = z.query(context.Background(), target, "close-pane")
+			quiet = 0
+		case strings.Contains(string(clients), "terminal_"):
+			quiet++
+		}
+		return quiet >= 10 // the greeting comes a moment after the client
+	})
+}
+
+// Resizes of an idle session that change nothing on screen (no frames, no bars,
+// a lone prompt) are followed too, by the fallback.
+func TestZellijFollowInvisibleResize(t *testing.T) {
+	z, target, client := bareZellij(t, Geometry{100, 30}, "")
+	recording := visualRecordingDir(t)
+	spec := CaptureSpec{Directory: filepath.Join(recording, "segment-0001"), RecordingID: filepath.Base(recording), Segment: 1, Format: activityFormatIndexed}
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	defer cancel()
+	observer, err := z.Start(ctx, target, spec)
+	if observer != nil {
+		defer func() {
+			stop, c := context.WithTimeout(context.Background(), 10*time.Second)
+			defer c()
+			_ = observer.Stop(stop)
+		}()
+	}
+	if err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	for _, g := range []Geometry{{120, 40}, {90, 24}} {
+		time.Sleep(6 * time.Second) // idle: past the quick looks
+		if err := setWinsize(client.master, g); err != nil {
+			t.Fatal(err)
+		}
+		waitFollowed(t, observer, g, 4*followFallback)
+	}
+}
+
+func TestZellijLateFollowFootage(t *testing.T) {
+	panes := t.TempDir()
+	z, target, client := bareZellij(t, Geometry{100, 30}, fmt.Sprintf(`command="/bin/sh" { args "-c" %q %q "GROWN" "SHRUNK"; }`, lateFollowScript, panes))
+	lateFollowFootage(t, z.recorder(target), target, panes, func(g Geometry) {
+		if err := setWinsize(client.master, g); err != nil {
+			t.Fatal(err)
+		}
+	})
 }
 
 // The same native observer used by holders must drain a pause, open the next
