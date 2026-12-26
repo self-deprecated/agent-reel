@@ -91,7 +91,7 @@ func TestV14BlockDamageKeepsWholePrefix(t *testing.T) {
 				t.Fatal("reader served a damaged block")
 			}
 			dst := filepath.Join(t.TempDir(), "salvaged")
-			out, err := Salvage(context.Background(), dir, dst, DefaultLimits())
+			out, err := salvageStore(t, dir, dst)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -112,7 +112,7 @@ func TestV14ProgressChainMustBeAtBlockEnd(t *testing.T) {
 		t.Fatalf("interior progress watermark: %+v", rep)
 	}
 	dst := filepath.Join(t.TempDir(), "salvaged")
-	out, err := Salvage(context.Background(), dir, dst, DefaultLimits())
+	out, err := salvageStore(t, dir, dst)
 	if err != nil {
 		t.Fatal(err)
 	}

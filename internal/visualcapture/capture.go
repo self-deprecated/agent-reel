@@ -542,10 +542,14 @@ func (c *Capture) Start(input io.ReadCloser) {
 	}()
 }
 
+// watchdog looks twenty times per StallAge, and once more exactly when a stall
+// comes of age. Work is timed from the first look that finds it pending, so a
+// stall is never declared early and at most one look late.
 func (c *Capture) watchdog(queued func() int) {
-	ticker := time.NewTicker(min(c.limits.FlushAge/2, 100*time.Millisecond))
-	defer ticker.Stop()
-	last := time.Now()
+	look := c.limits.StallAge / 20
+	timer := time.NewTimer(look)
+	defer timer.Stop()
+	last, idle := time.Now(), true
 	commits := c.commits.Load()
 	for {
 		select {
@@ -553,12 +557,15 @@ func (c *Capture) watchdog(queued func() int) {
 			return
 		case <-c.failed:
 			return
-		case <-ticker.C:
+		case <-timer.C:
 			n := c.commits.Load()
-			if n != commits || (!c.working.Load() && !c.buffered.Load() && queued() == 0) {
+			wasIdle := idle
+			idle = !c.working.Load() && !c.buffered.Load() && queued() == 0
+			if n != commits || idle || wasIdle {
 				last, commits = time.Now(), n
 			}
-			if time.Since(last) > c.limits.StallAge {
+			left := c.limits.StallAge - time.Since(last)
+			if left <= 0 {
 				if c.interpreting.Load() {
 					// Storage is not what stalled: the helper has not answered.
 					c.fail(helperFailure(fmt.Errorf("no readout within %s", c.limits.StallAge)))
@@ -567,6 +574,7 @@ func (c *Capture) watchdog(queued func() int) {
 				}
 				return
 			}
+			timer.Reset(min(look, left))
 		}
 	}
 }

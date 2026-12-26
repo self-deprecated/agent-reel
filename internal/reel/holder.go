@@ -505,6 +505,46 @@ func Hold(root, id string, backend Backend) error {
 	return holdWithActivity(root, id, backend, nil)
 }
 
+// holderHealth is how often a holder looks at what nothing announces: a failure
+// latched before its observer is done, storage warnings and a failed state write
+// to retry. Commands and the observer's end wake it at once. Tests change it.
+var holderHealth = time.Second
+
+type accepted struct {
+	conn net.Conn
+	err  error
+}
+
+// acceptControl accepts on its own goroutine, one connection at a time, so the
+// owner loop can wait for a command and its observer together. The returned
+// stop closes the listener and a connection nobody took, and returns once the
+// goroutine has ended.
+func acceptControl(ln net.Listener) (<-chan accepted, func()) {
+	accepts, quit, done := make(chan accepted), make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(done)
+		for {
+			conn, err := ln.Accept()
+			select {
+			case accepts <- accepted{conn, err}:
+			case <-quit:
+				if conn != nil {
+					_ = conn.Close()
+				}
+				return
+			}
+			if err != nil {
+				return
+			}
+		}
+	}()
+	return accepts, func() {
+		close(quit)
+		_ = ln.Close()
+		<-done
+	}
+}
+
 // holderNotify is the holder's only user notification channel: one line on
 // its stderr, which the detached exec appends to the private holder.log and
 // the packaged transient unit sends to the user journal. There is no desktop
@@ -586,6 +626,8 @@ func holdWithActivity(root, id string, backend Backend, startActivity func(*Stor
 	if err = os.Chmod(socket, 0600); err != nil {
 		return err
 	}
+	accepts, stopAccepting := acceptControl(ln)
+	defer stopAccepting()
 	// Activity has a separate bounded listener/writer so slow metadata cannot
 	// occupy the lifecycle accept loop or settle visual observer ownership.
 	// Endpoint startup failure remains an explicit activity connection error;
@@ -642,35 +684,41 @@ func holdWithActivity(root, id string, backend Backend, startActivity func(*Stor
 		}()
 		return false
 	}
+	health := time.NewTicker(holderHealth)
+	defer health.Stop()
 	for {
-		if finishing != nil {
-			select {
-			case <-finishing:
+		// A completed observer is released by the refresh it causes, so its
+		// closed Done never wakes the loop twice.
+		var observed <-chan struct{}
+		if m.observer != nil {
+			observed = m.observer.Done()
+		}
+		var conn net.Conn
+		select {
+		case <-finishing:
+			return nil
+		case a := <-accepts:
+			if a.err != nil {
+				return a.err
+			}
+			conn = a.conn
+		case <-observed:
+		case <-health.C:
+		}
+		if conn == nil {
+			// Detect unexpected observer completion even with no CLI.
+			if e := m.refresh(); e != nil && m.observer == nil {
+				// The holder exits here (a failed state write), so the
+				// recording ends whatever its persisted status says; its
+				// parent links still close before it does.
+				m.links.end()
+				return e
+			}
+			ended()
+			if m.shouldExit() && finish() {
 				return nil
-			default:
 			}
-		}
-		// Periodic health checks detect unexpected observer completion even with no CLI.
-		if err = ln.(*net.UnixListener).SetDeadline(time.Now().Add(250 * time.Millisecond)); err != nil {
-			return err
-		}
-		conn, e := ln.Accept()
-		if e != nil {
-			if ne, ok := e.(net.Error); ok && ne.Timeout() {
-				if e = m.refresh(); e != nil && m.observer == nil {
-					// The holder exits here (a failed state write), so the
-					// recording ends whatever its persisted status says; its
-					// parent links still close before it does.
-					m.links.end()
-					return e
-				}
-				ended()
-				if m.shouldExit() && finish() {
-					return nil
-				}
-				continue
-			}
-			return e
+			continue
 		}
 		stop := func() bool {
 			defer conn.Close()
@@ -801,6 +849,15 @@ func spawn(store *Store, v State, self string) error {
 	}
 	return fmt.Errorf("holder did not become reachable; inspect %s: %w", filepath.Join(dir, "holder.log"), e)
 }
+
+// ensureKeeps reports whether ensure leaves the target's current recording v
+// as it is. Only an explicit start or resume clears suppression, and leaving
+// `recording` sets it, so the persisted state decides. Any other state, such as
+// `starting` after a caller died before its start, may still launch capture.
+func ensureKeeps(v State) bool {
+	return v.ID != "" && (v.Suppressed || v.Status == "recording" || v.Status == "stopped")
+}
+
 func (s *Store) Control(ctx context.Context, t Target, command, self, binding string) (State, error) {
 	// Final sealed reads have no writer to serialize with. In particular,
 	// status/ensure must not create the library lock beside an immutable file.
@@ -838,6 +895,11 @@ func (s *Store) Control(ctx context.Context, t Target, command, self, binding st
 			}
 		} else if e != nil {
 			return e
+		}
+		if s.Gate != nil && !(command == "ensure" && ensureKeeps(v)) {
+			if e = s.Gate(); e != nil {
+				return e
+			}
 		}
 		if v.ID != "" && !(v.Status == "stopped" && (command == "start" || command == "resume")) {
 			result, e = s.controlExisting(v, command)

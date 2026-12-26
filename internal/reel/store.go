@@ -131,11 +131,16 @@ type launchSpec struct {
 // example a transient per-recording user-systemd unit, and return once the
 // process has been handed off. The CLI leaves it nil; the reachability wait,
 // the private socket and every holder semantic are unchanged either way.
+//
+// Store.Gate, when set, runs under the library lock before Control does
+// anything that could start capture; its error refuses the command. The CLI
+// checks the capture tools there.
 type Store struct {
 	SealName string
 	Root     string
 	Context  *RecordingContext
 	Launch   func(root, id string) error
+	Gate     func() error
 }
 
 var validID = regexp.MustCompile(`^[a-f0-9]{32}$`)

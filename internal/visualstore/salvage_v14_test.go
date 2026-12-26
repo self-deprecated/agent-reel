@@ -28,7 +28,7 @@ func TestV14SalvageFirstSeekExcludesDamagedEarlyTimestamp(t *testing.T) {
 			// The damaged block sorts before the good first block in the time
 			// index. The initial seek must choose the minimum sequence instead.
 			dst := filepath.Join(t.TempDir(), "salvaged")
-			out, err := Salvage(context.Background(), src, dst, DefaultLimits())
+			out, err := salvageStore(t, src, dst)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -111,7 +111,7 @@ func TestV14SalvageSkipsEmptySegmentViews(t *testing.T) {
 		t.Fatal(err)
 	}
 	dst := filepath.Join(t.TempDir(), "salvaged")
-	out, err := Salvage(context.Background(), src, dst, DefaultLimits())
+	out, err := salvageStore(t, src, dst)
 	if err != nil {
 		t.Fatal(err)
 	}
