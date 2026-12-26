@@ -20,11 +20,13 @@ import (
 	"sync/atomic"
 	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/self-deprecated/agent-reel/internal/archive"
 	"github.com/self-deprecated/agent-reel/internal/castexport"
 	"github.com/self-deprecated/agent-reel/internal/fidelity"
+	"github.com/self-deprecated/agent-reel/internal/viewblock"
 	"github.com/self-deprecated/agent-reel/internal/visualstore"
 	"github.com/self-deprecated/agent-reel/internal/visualtime"
 )
@@ -250,20 +252,47 @@ func castEvent(delta, kind, data string) string {
 	return fmt.Sprintf("[%s,%s,%s]\n", delta, k, d)
 }
 
-// session is one running capture fed through an OS pipe.
+// session is one running capture fed through a pipe.
 type session struct {
 	t *testing.T
 	c *Capture
-	w *os.File
+	w io.WriteCloser
 }
 
+// startSession feeds the capture through an OS pipe.
 func startSession(t *testing.T, cfg Config, f factories) *session {
 	t.Helper()
-	c, err := newCapture(cfg, f)
+	r, w, err := os.Pipe()
 	if err != nil {
 		t.Fatal(err)
 	}
-	r, w, err := os.Pipe()
+	return startSessionOn(t, cfg, f, r, w)
+}
+
+// inBubble runs test on synctest's clock. The process shares viewblock's encoder,
+// which would belong to the first bubble that used it; use it out here before.
+func inBubble(t *testing.T, test func(*testing.T)) {
+	t.Helper()
+	if _, _, err := viewblock.Encode([]viewblock.View{{Seq: 1}}); err != nil {
+		t.Fatal(err)
+	}
+	synctest.Test(t, test)
+}
+
+// startBubbleSession is startSession for a test on synctest's clock. That clock
+// stands still while a goroutine runs or is in a system call, so neither a slow
+// disk nor a starved machine takes any of a limit's time; only a wait in the
+// test's own hooks does. Waiting on an OS pipe would stop it for good, hence an
+// in-memory one: a write to a failed capture gets io.ErrClosedPipe, not EPIPE.
+func startBubbleSession(t *testing.T, cfg Config, f factories) *session {
+	t.Helper()
+	r, w := io.Pipe()
+	return startSessionOn(t, cfg, f, r, w)
+}
+
+func startSessionOn(t *testing.T, cfg Config, f factories, r io.ReadCloser, w io.WriteCloser) *session {
+	t.Helper()
+	c, err := newCapture(cfg, f)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -298,6 +327,24 @@ func (s *session) finish() error {
 		s.t.Fatal("capture did not finish")
 	}
 	return s.c.Err()
+}
+
+// realLimits are testLimits with the flush and stall ages of a real recording,
+// for tests on synctest's clock.
+func realLimits() Limits {
+	limits := testLimits()
+	limits.FlushAge, limits.StallAge = Defaults().FlushAge, Defaults().StallAge
+	return limits
+}
+
+// expectStallAge requires a stall that began then to be declared now: not before
+// StallAge, and at most one look late.
+func expectStallAge(t *testing.T, began time.Time) {
+	t.Helper()
+	stall := Defaults().StallAge
+	if age := time.Since(began); age < stall || age > stall+stall/stallLooks {
+		t.Fatalf("stall declared after %s, want %s to a twentieth more", age, stall)
+	}
 }
 
 func waitFor(t *testing.T, what string, cond func() bool) {
@@ -504,14 +551,15 @@ func TestLinesAndView(t *testing.T) {
 // ---------------------------------------------------------------------------
 // A3: true idle
 
-func TestTrueIdleCommitsNothing(t *testing.T) {
+func TestTrueIdleCommitsNothing(t *testing.T) { inBubble(t, testTrueIdleCommitsNothing) }
+
+func testTrueIdleCommitsNothing(t *testing.T) {
 	rec := recordingDir(t)
-	limits := testLimits()
-	limits.FlushAge, limits.StallAge = 40*time.Millisecond, 400*time.Millisecond
+	limits := realLimits()
 	cfg := config(rec, 1, limits)
 	term := newFakeTerminal(20, 4)
 	hook := &hookedWriter{}
-	s := startSession(t, cfg, fakes(term, hook))
+	s := startBubbleSession(t, cfg, fakes(term, hook))
 	if p := s.c.Placement(); p.Precision != "unknown" {
 		t.Fatalf("placement before the header %+v", p)
 	}
@@ -540,15 +588,19 @@ func TestTrueIdleCommitsNothing(t *testing.T) {
 	term.gate, term.entered = make(chan struct{}), make(chan struct{}, 1)
 	gate := term.gate
 	term.mu.Unlock()
+	open := sync.OnceFunc(func() {
+		term.mu.Lock()
+		term.gate = nil
+		term.mu.Unlock()
+		close(gate)
+	})
+	defer open()
 	s.write(castEvent("0.5", "o", "pending"))
 	<-term.entered
 	if p := s.c.Placement(); p.Precision != "unknown" {
 		t.Fatalf("placement with a pending line %+v", p)
 	}
-	term.mu.Lock()
-	term.gate = nil
-	term.mu.Unlock()
-	close(gate)
+	open()
 	s.write(castEvent("0.5", "x", "0"))
 	if err := s.finish(); err != nil {
 		t.Fatal(err)
@@ -924,11 +976,15 @@ func TestFullStorageAcknowledgesNothing(t *testing.T) {
 }
 
 func TestSlowStorageBacklogIsNeverAcknowledged(t *testing.T) {
+	inBubble(t, testSlowStorageBacklogIsNeverAcknowledged)
+}
+
+func testSlowStorageBacklogIsNeverAcknowledged(t *testing.T) {
 	rec := recordingDir(t)
-	limits := testLimits()
-	limits.FlushAge, limits.StallAge = 20*time.Millisecond, 150*time.Millisecond
-	cfg := config(rec, 1, limits)
+	cfg := config(rec, 1, realLimits())
 	release := make(chan struct{})
+	free := sync.OnceFunc(func() { close(release) })
+	defer free() // a failure below must not leave the commit blocked
 	blocked := make(chan struct{})
 	hook := &hookedWriter{}
 	hook.commit = func(n int64, cutoff visualtime.Cutoff, real func(visualtime.Cutoff) error) error {
@@ -938,17 +994,19 @@ func TestSlowStorageBacklogIsNeverAcknowledged(t *testing.T) {
 		}
 		return real(cutoff)
 	}
-	s := startSession(t, cfg, fakes(newFakeTerminal(20, 4), hook))
+	s := startBubbleSession(t, cfg, fakes(newFakeTerminal(20, 4), hook))
 	s.write(castHeader(20, 4))
 	waitFor(t, "the header commit", func() bool { return s.c.Stats().Views == 1 })
 	ackBefore := fileHash(t, cfg.Acknowledged)
+	began := time.Now() // pending from here; the flush that blocks comes later
 	s.write(castEvent("0.5", "o", "slow"))
 	<-blocked
 	select {
 	case <-s.c.Failed():
-	case <-time.After(10 * time.Second):
+	case <-time.After(time.Minute):
 		t.Fatal("the watchdog never fired while the commit was blocked")
 	}
+	expectStallAge(t, began)
 	if storageStage(s.c.Err()) != "backlog" {
 		t.Fatalf("slow storage error %v", s.c.Err())
 	}
@@ -957,7 +1015,7 @@ func TestSlowStorageBacklogIsNeverAcknowledged(t *testing.T) {
 		t.Fatal("done while the commit was still blocked")
 	default:
 	}
-	close(release)
+	free()
 	<-s.c.Done()
 	if fileHash(t, cfg.Acknowledged) != ackBefore {
 		t.Fatal("a batch that committed after the backlog failure was acknowledged")
@@ -975,13 +1033,13 @@ func TestSlowStorageBacklogIsNeverAcknowledged(t *testing.T) {
 // watchdog fires within StallAge, and because a helper call is in flight the
 // failure is a plain helper failure, never a storage failure. Nothing past the
 // acknowledged prefix is acknowledged.
-func TestHungHelperIsAPlainFailure(t *testing.T) {
+func TestHungHelperIsAPlainFailure(t *testing.T) { inBubble(t, testHungHelperIsAPlainFailure) }
+
+func testHungHelperIsAPlainFailure(t *testing.T) {
 	rec := recordingDir(t)
-	limits := testLimits()
-	limits.FlushAge, limits.StallAge = 20*time.Millisecond, 200*time.Millisecond
-	cfg := config(rec, 1, limits)
+	cfg := config(rec, 1, realLimits())
 	term := newFakeTerminal(20, 4)
-	s := startSession(t, cfg, fakes(term, nil))
+	s := startBubbleSession(t, cfg, fakes(term, nil))
 	s.write(castHeader(20, 4))
 	waitFor(t, "the header commit", func() bool { return s.c.Stats().Views == 1 })
 	ackBefore := fileHash(t, cfg.Acknowledged)
@@ -1005,15 +1063,15 @@ func TestHungHelperIsAPlainFailure(t *testing.T) {
 	<-entered
 	select {
 	case <-s.c.Failed():
-	case <-time.After(10 * limits.StallAge):
+	case <-time.After(time.Minute):
 		t.Fatal("the watchdog never fired on a hung helper")
 	}
-	t.Logf("failed %s after the line was received", time.Since(started).Round(time.Millisecond))
+	expectStallAge(t, started)
 	err := s.c.Err()
 	if err == nil || archive.IsStorageFailure(err) || !strings.Contains(err.Error(), "no readout") {
 		t.Fatalf("hung helper error %v", err)
 	}
-	if _, werr := io.WriteString(s.w, castEvent("0.5", "o", "more")); !errors.Is(werr, syscall.EPIPE) {
+	if _, werr := io.WriteString(s.w, castEvent("0.5", "o", "more")); !errors.Is(werr, io.ErrClosedPipe) {
 		t.Fatalf("input still open after failure: %v", werr)
 	}
 	if fileHash(t, cfg.Acknowledged) != ackBefore {
