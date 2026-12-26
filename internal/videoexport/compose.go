@@ -398,10 +398,12 @@ func (j *composeJob) eval(expr string, out any) error {
 
 // prepareChunk preflights every geometry of chunk i with its presentation,
 // loads its cast (or card), measures it, applies the view and the overlays.
-func (j *composeJob) prepareChunk(i int) (ComposeChunkResult, error) {
+// With check it stops short of the cast and judges the view and the overlays on
+// the preflight; without, it takes the preflight from the check before it.
+func (j *composeJob) prepareChunk(i int, check bool) (ComposeChunkResult, error) {
 	c := j.req.Chunks[i]
 	if !c.card() && !c.single() {
-		return j.prepareLayout(i)
+		return j.prepareLayout(i, check)
 	}
 	pres, _ := c.Presentation.normalize()
 	var view *ViewCells
@@ -431,7 +433,11 @@ func (j *composeJob) prepareChunk(i int) (ComposeChunkResult, error) {
 		}
 	} else {
 		slot.Kind = "terminal"
-		for _, g := range geoms {
+		unmeasured := geoms
+		if !check {
+			unmeasured, slot.Geometries = nil, j.result.Chunks[i].Slots[0].Geometries
+		}
+		for _, g := range unmeasured {
 			if err := j.eval(`loadChunk('/geometry/`+strconv.Itoa(g.Cols)+`x`+strconv.Itoa(g.Rows)+`.cast',`+cfg+`)`, nil); err != nil {
 				return res, fmt.Errorf("chunk %d preflight %dx%d: official player could not load it", i+1, g.Cols, g.Rows)
 			}
@@ -457,6 +463,8 @@ func (j *composeJob) prepareChunk(i int) (ComposeChunkResult, error) {
 		if view != nil && len(geoms) != 1 {
 			return res, fmt.Errorf("chunk %d: a cells view needs one terminal size in the segment; it has %d", i+1, len(geoms))
 		}
+	}
+	if cast != "" && !check {
 		if err := j.eval(`loadChunk('/chunk/`+strconv.Itoa(i)+`.cast',`+cfg+`)`, nil); err != nil {
 			return res, fmt.Errorf("chunk %d: official player could not load its render input", i+1)
 		}
@@ -473,7 +481,9 @@ func (j *composeJob) prepareChunk(i int) (ComposeChunkResult, error) {
 	}
 	var m composeMeasurement
 	if !res.Card {
-		if err := j.eval(`measure()`, &m); err != nil {
+		if check {
+			m.Measurement = slot.Geometries[0]
+		} else if err := j.eval(`measure()`, &m); err != nil {
 			return res, fmt.Errorf("chunk %d: %w", i+1, err)
 		}
 		m.LineHeight = (m.Height - 2*m.BorderPx) / float64(m.Rows)
@@ -687,6 +697,30 @@ func (j *composeJob) render(ctx context.Context, picks []framePick) error {
 			}
 		}
 	}
+	prepare := func(i int, check bool) error {
+		res, err := j.prepareChunk(i, check)
+		// Keep the private copies' hashes from open.
+		for s := range res.Slots {
+			if s < len(j.result.Chunks[i].Slots) {
+				res.Slots[s].SourceSHA256, res.Slots[s].SourceBytes = j.result.Chunks[i].Slots[s].SourceSHA256, j.result.Chunks[i].Slots[s].SourceBytes
+			}
+		}
+		j.result.Chunks[i] = res
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return err
+	}
+	// Check every chunk first: a refused one must not cost the paint of the
+	// chunks before it.
+	for n, pick := range picks {
+		if n > 0 && picks[n-1].chunk == pick.chunk {
+			continue
+		}
+		if err := prepare(pick.chunk, true); err != nil {
+			return err
+		}
+	}
 	prepared := -1
 	var clip ClipRect
 	var outgoing []byte
@@ -694,18 +728,10 @@ func (j *composeJob) render(ctx context.Context, picks []framePick) error {
 		i, k := pick.chunk, pick.frame
 		c := j.req.Chunks[i]
 		if i != prepared {
-			res, err := j.prepareChunk(i)
-			// Keep the private copies' hashes from open.
-			for s := range res.Slots {
-				if s < len(j.result.Chunks[i].Slots) {
-					res.Slots[s].SourceSHA256, res.Slots[s].SourceBytes = j.result.Chunks[i].Slots[s].SourceSHA256, j.result.Chunks[i].Slots[s].SourceBytes
-				}
-			}
-			j.result.Chunks[i] = res
-			if err != nil {
+			if err := prepare(i, false); err != nil {
 				return err
 			}
-			prepared, clip, outgoing = i, res.Clip, j.last
+			prepared, clip, outgoing = i, j.result.Chunks[i].Clip, j.last
 		}
 		if err := ctx.Err(); err != nil {
 			return err
