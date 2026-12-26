@@ -52,7 +52,7 @@ func (b *reopenBrowser) lose(how string) {
 func (b *reopenBrowser) open(at float64) string {
 	b.t.Helper()
 	runBrowser(b.t, b.ctx, chromedp.Navigate(b.base+viewerURL(b.id, "history", 1, at)))
-	dvrSafetyText(b.t, b.ctx, "VIEW-AT-000.0")
+	dvrSafetyText(b.t, b.ctx, "VIEW-AT-")
 	return dvrSafetyToken(b.t, b.ctx)
 }
 
@@ -86,7 +86,13 @@ func TestBrowserExpiredHistoryOffersToContinue(t *testing.T) {
 					// Short windows, so that playing soon needs a new one.
 					b.h.history.visual.budgets.WindowSpan = time.Second
 				}
-				token := b.open(28)
+				// Paused cases start early: whatever the machine, the position stays
+				// well before the views that end them.
+				from := 28.0
+				if c.action != "play on" {
+					from = 5
+				}
+				token := b.open(from)
 				if c.action != "play on" {
 					dvrSafetyPause(t, b.ctx)
 				}
@@ -100,19 +106,19 @@ func TestBrowserExpiredHistoryOffersToContinue(t *testing.T) {
 				}
 				runBrowser(t, b.ctx, chromedp.Poll(`!document.querySelector('#terminal-frame')&&document.querySelector('#player-status')?.textContent==='This saved view has expired.'&&document.querySelectorAll('.player-notice a').length===1`, nil))
 				b.quiet()
-				if n := len(b.h.history.store.cutoffs); n != 0 {
+				if n := b.histories(); n != 0 {
 					t.Fatal("a history was opened by itself", n)
 				}
 				var label string
 				runBrowser(t, b.ctx, chromedp.Text(`[data-history-reopen]`, &label))
-				if !strings.HasPrefix(label, "Continue from 0:") {
+				if !strings.HasPrefix(label, "Continue from ") {
 					t.Fatal("button", label)
 				}
 				dvrSafetyNavigate(t, b.ctx, `document.querySelector('[data-history-reopen]').click()`)
 				runBrowser(t, b.ctx, chromedp.Poll(`document.querySelector('#player-status')?.dataset.state==='playing'`, nil))
 				var at float64
 				runBrowser(t, b.ctx, chromedp.Evaluate(`Number(new URLSearchParams(location.search).get('at'))`, &at))
-				if dvrSafetyToken(t, b.ctx) == token || at < 28 || at > 40 {
+				if dvrSafetyToken(t, b.ctx) == token || at < from || at > 70 {
 					t.Fatalf("continued at %gs", at)
 				}
 			})
@@ -124,36 +130,100 @@ func TestBrowserExpiredHistoryOffersToContinue(t *testing.T) {
 // back.
 func TestBrowserHistoryLibraryNotAnswering(t *testing.T) {
 	b := newReopenBrowser(t, true)
-	b.open(28)
+	b.open(5)
 	dvrSafetyPause(t, b.ctx)
 	b.down.Store(true)
 	dvrSafetyScrub(t, b.ctx, 200.0/300)
-	runBrowser(t, b.ctx, chromedp.Poll(`document.querySelector('#player-status')?.textContent==='Playback stopped: the library is not answering.'&&document.querySelector('[data-history-reopen]')?.textContent.startsWith('Try again from 0:2')`, nil))
+	runBrowser(t, b.ctx, chromedp.Poll(`document.querySelector('#player-status')?.textContent==='Playback stopped: the library is not answering.'&&document.querySelector('[data-history-reopen]')?.textContent.startsWith('Try again from 0:')`, nil))
 	b.quiet()
 	b.lose("restart")
 	b.down.Store(false)
 	dvrSafetyNavigate(t, b.ctx, `document.querySelector('[data-history-reopen]').click()`)
-	dvrSafetyText(t, b.ctx, "VIEW-AT-000.0")
+	dvrSafetyText(t, b.ctx, "VIEW-AT-")
 }
 
-// A busy library is named as such, and the button's target is always a position
-// the server accepts, labelled as the server labels it.
-func TestBrowserHistoryBusyAndPosition(t *testing.T) {
+// report has the player frame say, as the player does, how long its view is and
+// where it stands, and then fail.
+func (b *reopenBrowser) report(duration, at string) {
+	b.t.Helper()
+	// The player's own duration comes first, so that the one given here stays.
+	runBrowser(b.t, b.ctx,
+		chromedp.Poll(`!!document.querySelector('#terminal-frame')?.contentDocument?.querySelector('.ap-time-elapsed')?.dataset.duration`, nil),
+		chromedp.Evaluate(`document.querySelector('#terminal-frame').contentWindow.eval("for(const m of [{state:'duration',duration:`+duration+`},{state:'time',time:`+at+`},{state:'error'}])parent.postMessage({agentReel:'player',...m},location.origin)")`, nil),
+		chromedp.Poll(`!document.querySelector('#terminal-frame')&&!!document.querySelector('[data-history-reopen]')`, nil))
+}
+
+func (b *reopenBrowser) button() (href, label string) {
+	b.t.Helper()
+	runBrowser(b.t, b.ctx, chromedp.Evaluate(`document.querySelector('[data-history-reopen]').getAttribute('href')`, &href), chromedp.Text(`[data-history-reopen]`, &label))
+	return href, label
+}
+
+// The button's target is always a position the server plays, labelled as the
+// server labels it, also when the player reports a time outside its view.
+func TestBrowserHistoryButtonPosition(t *testing.T) {
+	for _, kind := range []string{"sealed", "live"} {
+		t.Run(kind, func(t *testing.T) {
+			b := newReopenBrowser(t, kind == "sealed")
+			for _, c := range []struct{ duration, at, target, label string }{
+				{"300", "-0.0004", "0", "0:00"},
+				{"300", "70.5019", "70.501", "1:10"},
+				{"300", "300.0196", "300", "5:00"}, // Past the end, as after a stall.
+				{"undefined", "300.0196", "300", "5:00"},
+				{"NaN", "300.0196", "300", "5:00"},
+				{"7200", "3671", "3671", "1:01:11"},
+			} {
+				b.open(70)
+				b.report(c.duration, c.at)
+				href, label := b.button()
+				if !strings.HasSuffix(href, "&at="+c.target) || !strings.HasSuffix(label, " from "+c.label) {
+					t.Errorf("%s of %s: %s, %q", c.at, c.duration, href, label)
+				}
+				if status, page := visualGet(t, b.base+href); status != http.StatusOK || strings.Contains(string(page), `id="terminal-frame"`) != (c.duration != "7200") {
+					t.Errorf("%s of %s: the button leads to a page without a player (%d)", c.at, c.duration, status)
+				}
+			}
+			if kind == "sealed" {
+				return
+			}
+			// The recording grows while its view stands at the end.
+			b.open(70)
+			b.commit(400)
+			b.acknowledge()
+			b.report("300", "300.0196")
+			b.lose("restart")
+			href, _ := b.button()
+			if status, page := visualGet(t, b.base+href); !strings.HasSuffix(href, "&at=300") || status != http.StatusOK || !strings.Contains(string(page), `id="terminal-frame"`) {
+				t.Errorf("after growing: %s, %d", href, status)
+			}
+		})
+	}
+}
+
+// A busy library is named as such. A player that never told its length leaves
+// the position the page was opened at.
+func TestBrowserHistoryBusyLibrary(t *testing.T) {
 	b := newReopenBrowser(t, true)
-	for at, want := range map[string][2]string{"-0.0004": {"0", "0:00"}, "70.5019": {"70.501", "1:10"}, "3671": {"3671", "1:01:11"}} {
-		runBrowser(t, b.ctx, chromedp.Navigate(b.base+viewerURL(b.id, "history", 1, 70)), chromedp.Poll(`document.querySelector('#player-status')?.dataset.state==='playing'`, nil))
-		b.busy.Store(true)
-		var href, label string
-		runBrowser(t, b.ctx,
-			chromedp.Evaluate(`document.querySelector('#terminal-frame').contentWindow.eval("parent.postMessage({agentReel:'player',state:'time',time:`+at+`},location.origin);parent.postMessage({agentReel:'player',state:'error'},location.origin)")`, nil),
-			chromedp.Poll(`document.querySelector('#player-status').textContent==='Playback stopped: the library is busy.'`, nil),
-			chromedp.Evaluate(`document.querySelector('[data-history-reopen]').getAttribute('href')`, &href), chromedp.Text(`[data-history-reopen]`, &label))
-		b.busy.Store(false)
-		if !strings.HasSuffix(href, "&at="+want[0]) || label != "Try again from "+want[1] {
-			t.Errorf("position %s: %s, %q", at, href, label)
-		}
-		if status, _ := visualGet(t, b.base+href); status != http.StatusOK {
-			t.Errorf("position %s: the button leads to %d", at, status)
+	b.busy.Store(true)
+	runBrowser(t, b.ctx, chromedp.Navigate(b.base+viewerURL(b.id, "history", 1, 70)), chromedp.Poll(`document.querySelector('#player-status')?.textContent==='Playback stopped: the library is busy.'`, nil))
+	if href, label := b.button(); !strings.HasSuffix(href, "&at=70") || label != "Try again from 1:10" {
+		t.Fatal(href, label)
+	}
+	b.quiet()
+}
+
+// The button takes the keyboard focus over from the player it replaces, and
+// from nothing else.
+func TestBrowserHistoryButtonFocus(t *testing.T) {
+	b := newReopenBrowser(t, true)
+	for focus, want := range map[string]bool{"#terminal-frame": true, "a.brand,.viewer-bar a": false} {
+		b.open(70)
+		var focused, moved bool
+		runBrowser(t, b.ctx, chromedp.Evaluate(`(()=>{const e=document.querySelector('`+focus+`');e.focus();return document.activeElement===e})()`, &focused))
+		b.report("300", "70")
+		runBrowser(t, b.ctx, chromedp.Evaluate(`document.activeElement===document.querySelector('[data-history-reopen]')`, &moved))
+		if !focused || moved != want {
+			t.Errorf("focus on %s: %v, moved to the button: %v", focus, focused, moved)
 		}
 	}
 }

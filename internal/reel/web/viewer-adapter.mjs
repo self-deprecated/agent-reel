@@ -20,17 +20,19 @@ if (frame) {
   let deadline;
   const clearDeadline = () => { clearTimeout(deadline); deadline = undefined; };
   let position = Number(new URL(frame.dataset.src, location.href).searchParams.get('at')) || 0;
+  let end = Infinity; // This view's length. A playing player may report a time just past it.
   // A stopped history offers one way on: its segment's saved footage from the
   // same position, opened only by the user. One request asks why it stopped;
   // nothing here retries.
-  const offerReopen = async () => {
-    const at = Math.max(0, Math.floor(position * 1000) / 1000);
+  const offerReopen = async focus => {
+    const at = Math.max(0, Math.floor(Math.min(position, end) * 1000) / 1000);
     const label = clock(at).replace(/^0(?=\d:)/, ''); // 1:10, as Go writes it
     const link = document.createElement('a');
     link.className = 'notice-action'; link.dataset.historyReopen = '';
     link.href = frame.dataset.reopen + at;
     link.textContent = `Try again from ${label}`;
     status.after(link);
+    if (focus) link.focus();
     try {
       const response = await fetch(frame.dataset.history, { method: 'HEAD', cache: 'no-store', credentials: 'same-origin' });
       if (response.status === 503) setStatus('Playback stopped: the library is busy.', true, 'unavailable');
@@ -48,11 +50,12 @@ if (frame) {
     clearDeadline();
     if (stopped) return;
     stopped = true;
+    const focused = document.activeElement === frame;
     frame.remove(); // Hard disposal includes the vendor's pending retry timers.
     if (live) setStatus('Live unavailable or ended. Retry, or play the recording from the start.', true, 'unavailable');
     else {
       setStatus('Playback unavailable. The selected history may not be complete or supported.', true, 'unavailable');
-      void offerReopen();
+      void offerReopen(focused);
     }
   };
   const armDeadline = () => {
@@ -72,6 +75,7 @@ if (frame) {
         else { clearDeadline(); setStatus('Ended', false, 'ended'); }
         break;
       case 'offline': case 'error': unavailable(); break;
+      case 'duration': if (Number.isFinite(event.data.duration)) end = event.data.duration; break;
       case 'time': if (Number.isFinite(event.data.time)) { position = event.data.time; onTime(position); } break;
     }
   });

@@ -9,6 +9,7 @@ import (
 )
 
 // reopenFixture is one recording of 300 seconds, sealed or still being captured.
+// Its screen changes often between 30 and 57 seconds.
 func reopenFixture(t *testing.T, sealed bool) *visualGUI {
 	t.Helper()
 	status := "recording"
@@ -17,7 +18,11 @@ func reopenFixture(t *testing.T, sealed bool) *visualGUI {
 	}
 	g := newVisualGUI(t, status)
 	g.begin(1, 80, 24)
-	for _, at := range []float64{0, 30, 31.5, 33, 34.5, 70, 130} {
+	views := []float64{0}
+	for at := 30.0; at <= 57; at += 1.5 {
+		views = append(views, at)
+	}
+	for _, at := range append(views, 70, 130) {
 		g.view(at, visualGUIText(fmt.Sprintf("VIEW-AT-%05.1f", at)))
 	}
 	if sealed {
@@ -54,6 +59,14 @@ func (g *visualGUI) loseHistory(how string) {
 	g.h = h
 }
 
+// histories counts the open ones.
+func (g *visualGUI) histories() int {
+	s := g.h.history.store
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.cutoffs)
+}
+
 // A page whose history is gone says so and has one button, which keeps the
 // position. Loading it, however often, opens no other history by itself.
 func TestExpiredHistoryPageOffersToContinue(t *testing.T) {
@@ -74,7 +87,7 @@ func TestExpiredHistoryPageOffersToContinue(t *testing.T) {
 						t.Fatal(w.Code, body)
 					}
 				}
-				if n := len(g.h.history.store.cutoffs); n != 0 {
+				if n := g.histories(); n != 0 {
 					t.Fatal("a page load opened a history by itself", n)
 				}
 				w := libraryRequest(g.h, viewerURL(g.id, "history", 1, 70.5), nil)
