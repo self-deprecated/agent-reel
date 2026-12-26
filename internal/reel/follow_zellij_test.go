@@ -174,9 +174,6 @@ func TestZellijFollowsClientResize(t *testing.T) {
 	if g := observer.Observation().Geometry; g != large {
 		t.Fatalf("started at %+v, session is %+v", g, large)
 	}
-	following := func(g Geometry) func() bool {
-		return func() bool { f := observer.Observation().Follow; return f != nil && f.Current == g }
-	}
 	time.Sleep(time.Second)
 
 	laptop := attachZellijClient(t, 90, 30, "attach", name)
@@ -186,7 +183,7 @@ func TestZellijFollowsClientResize(t *testing.T) {
 		small = g
 		return err == nil && g.Columns < large.Columns && g.Rows < large.Rows
 	})
-	waitFor(t, "the recording to follow the shrink", 10*time.Second, following(small))
+	waitFollowed(t, observer, small, 4*followFallback)
 	time.Sleep(time.Second)
 
 	laptop.detach()
@@ -194,7 +191,7 @@ func TestZellijFollowsClientResize(t *testing.T) {
 		g, err := observe()
 		return err == nil && g == large
 	})
-	waitFor(t, "the recording to follow the growth", 10*time.Second, following(large))
+	waitFollowed(t, observer, large, 4*followFallback)
 	time.Sleep(2 * time.Second)
 
 	follow := observer.Observation().Follow
@@ -450,9 +447,7 @@ func TestZellijFollowInvisibleResize(t *testing.T) {
 		if err := setWinsize(client.master, g); err != nil {
 			t.Fatal(err)
 		}
-		waitFor(t, "the recording to follow the resize", 4*followFallback, func() bool {
-			return observer.Observation().Follow.Current == g
-		})
+		waitFollowed(t, observer, g, 4*followFallback)
 	}
 }
 

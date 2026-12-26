@@ -44,6 +44,21 @@ func waitFor(t *testing.T, what string, timeout time.Duration, ok func() bool) {
 	}
 }
 
+// waitFollowed waits until a recording has followed its session to g.
+func waitFollowed(t *testing.T, o Observer, g Geometry, timeout time.Duration) {
+	t.Helper()
+	for deadline := time.Now().Add(timeout); o.Observation().Follow.Current != g; time.Sleep(100 * time.Millisecond) {
+		select {
+		case <-o.Done():
+			t.Fatalf("the recording ended before it followed to %+v: %v", g, o.Err())
+		default:
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("not followed to %+v: %+v", g, o.Observation().Follow)
+		}
+	}
+}
+
 // markerColumn is the cell column where text starts on screen, or -1.
 func markerColumn(screen castexport.Screen, text string) int {
 	col := -1
