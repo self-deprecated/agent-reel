@@ -29,6 +29,10 @@ const Builder = "areel-textindex/1"
 // read authenticates a whole view block, however few of its views it returns.
 const viewPage = 512
 
+// rowBatch bounds the rows held as decoded cells, which are far larger than
+// their text. A variable only so a test can compare batch sizes.
+var rowBatch = 512
+
 // activityTextMax bounds the indexed text of one activity row, in runes.
 const activityTextMax = 1024
 
@@ -122,7 +126,7 @@ func Build(ctx context.Context, src Source, path string) (stats Stats, err error
 			return err
 		}
 		defer c.close()
-		w := &walker{src: src, tx: tx, codec: c, rowDoc: map[int64]int{}, screens: map[int64][]int64{}}
+		w := &walker{src: src, rowCells: src.Visual.RowCells, tx: tx, codec: c, rowDoc: map[int64]int{}, screens: map[int64][]int64{}}
 		if w.insertText, err = tx.PrepareContext(ctx, `INSERT INTO text_block(id, kind, first_doc, count, raw_bytes, payload) VALUES(?, ?, ?, ?, ?, ?)`); err != nil {
 			return err
 		}
@@ -196,7 +200,9 @@ func syncPath(path string) error {
 }
 
 type walker struct {
-	src        Source
+	src Source
+	// rowCells is src.Visual.RowCells; a test counts the rows it hands out.
+	rowCells   func(context.Context, visualstore.Selection, []int64) (map[int64][]castexport.Cell, error)
 	tx         *sql.Tx
 	codec      *codec
 	insertText *sql.Stmt
@@ -291,7 +297,7 @@ func (w *walker) walkViews(ctx context.Context) error {
 			}
 			views := page[:min(viewPage, len(page))]
 			page = page[len(views):]
-			cells, err := w.prefetch(ctx, views, prevScreen)
+			texts, err := w.prefetch(ctx, views, prevScreen)
 			if err != nil {
 				return err
 			}
@@ -310,13 +316,13 @@ func (w *walker) walkViews(ctx context.Context) error {
 				for y, rid := range rowIDs {
 					i, known := w.rowDoc[rid]
 					if !known {
-						c, ok := cells[rid]
+						row, ok := texts[rid]
 						if !ok {
 							return fmt.Errorf("text index: row %d was not prefetched", rid)
 						}
 						i = -1
-						if text, cols, ok := RowText(c); ok {
-							doc, err := w.addDoc(KindScreen, rid, text, cols)
+						if row.ok {
+							doc, err := w.addDoc(KindScreen, rid, row.text, row.cols)
 							if err != nil {
 								return err
 							}
@@ -360,9 +366,16 @@ func (w *walker) closeSpan(rid int64, at visualtime.Time) {
 	}
 }
 
+// rowText is what RowText returned for one row.
+type rowText struct {
+	text string
+	cols []int
+	ok   bool
+}
+
 // prefetch reads, in bounded batches, the row ids of every screen this page
-// changes to and the cells of every row not seen before.
-func (w *walker) prefetch(ctx context.Context, views []visualstore.ViewRecord, prevScreen int64) (map[int64][]castexport.Cell, error) {
+// changes to and the text of every row not seen before.
+func (w *walker) prefetch(ctx context.Context, views []visualstore.ViewRecord, prevScreen int64) (map[int64]rowText, error) {
 	if len(w.screens) > 8192 {
 		clear(w.screens)
 	}
@@ -397,17 +410,19 @@ func (w *walker) prefetch(ctx context.Context, views []visualstore.ViewRecord, p
 		}
 	}
 	sort.Slice(rows, func(i, j int) bool { return rows[i] < rows[j] })
-	cells := make(map[int64][]castexport.Cell, len(rows))
-	for start := 0; start < len(rows); start += visualstore.MaxContentBatch {
-		got, err := w.src.Visual.RowCells(ctx, w.sel, rows[start:min(start+visualstore.MaxContentBatch, len(rows))])
+	texts := make(map[int64]rowText, len(rows))
+	for start := 0; start < len(rows); start += rowBatch {
+		got, err := w.rowCells(ctx, w.sel, rows[start:min(start+rowBatch, len(rows))])
 		if err != nil {
 			return nil, err
 		}
-		for id, c := range got {
-			cells[id] = c
+		for id, cells := range got {
+			var row rowText
+			row.text, row.cols, row.ok = RowText(cells)
+			texts[id] = row
 		}
 	}
-	return cells, nil
+	return texts, nil
 }
 
 // flushOccurrences writes the first appearances, block by block, once every

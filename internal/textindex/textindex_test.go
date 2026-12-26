@@ -3,13 +3,16 @@ package textindex
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
 	"unicode"
+	"weak"
 
 	"github.com/self-deprecated/agent-reel/internal/archive"
 	"github.com/self-deprecated/agent-reel/internal/castexport"
@@ -421,4 +424,140 @@ func TestWalkAcrossPages(t *testing.T) {
 		}
 		return nil
 	}))
+}
+
+// indexRecords dumps every table of an index, the FTS shadow tables included,
+// except the time it was built.
+func indexRecords(t *testing.T, path string) map[string]string {
+	t.Helper()
+	db, err := sql.Open("sqlite", "file:"+path+"?mode=ro")
+	must(t, err)
+	defer db.Close()
+	tables, err := db.Query(`SELECT name FROM sqlite_schema WHERE type = 'table' AND sql NOT LIKE 'CREATE VIRTUAL%'`)
+	must(t, err)
+	out := map[string]string{}
+	for tables.Next() {
+		var name string
+		must(t, tables.Scan(&name))
+		out[name] = ""
+	}
+	must(t, errors.Join(tables.Err(), tables.Close()))
+	for name := range out {
+		query := `SELECT * FROM "` + name + `"`
+		if name == "meta" {
+			query += ` WHERE key <> 'built_at'`
+		}
+		rows, err := db.Query(query + ` ORDER BY 1, 2`)
+		must(t, err)
+		columns, err := rows.Columns()
+		must(t, err)
+		values, into := make([]any, len(columns)), make([]any, len(columns))
+		for i := range values {
+			into[i] = &values[i]
+		}
+		var dump strings.Builder
+		for rows.Next() {
+			must(t, rows.Scan(into...))
+			fmt.Fprintf(&dump, "%x\n", values)
+		}
+		must(t, errors.Join(rows.Err(), rows.Close()))
+		out[name] = dump.String()
+	}
+	return out
+}
+
+// scrolling completes a recording in which every view shows only new rows,
+// wide, blank and control characters included.
+func scrolling(t *testing.T, views int) *fixture {
+	f := newFixture(t, 40, 8)
+	for i := 0; i < views; i++ {
+		lines := make([]string, 8)
+		for y := range lines {
+			lines[y] = fmt.Sprintf("line %d output", i*8+y)
+		}
+		lines[5], lines[6] = "", fmt.Sprintf("\x01 ⠋ é %d", i)
+		s := screen(40, 8, lines...)
+		s.Cells[7][0], s.Cells[7][1] = castexport.Cell{Char: '界', Width: 2}, castexport.Cell{}
+		f.view(float64(i)*0.1, s)
+	}
+	f.complete(float64(views))
+	return f
+}
+
+// The number of rows decoded together bounds memory only: every table of the
+// index is the same for any batch size.
+func TestRowBatchKeepsIndex(t *testing.T) {
+	f := scrolling(t, viewPage+88)
+	defer func(n int) { rowBatch = n }(rowBatch)
+	build := func(n int) map[string]string {
+		rowBatch = n
+		ix, _ := f.build("batch")
+		defer ix.Close()
+		return indexRecords(t, filepath.Join(filepath.Dir(f.dir), "index.sqlite"))
+	}
+	want := build(visualstore.MaxContentBatch)
+	if want["text_block"] == "" || want["occ_block"] == "" || want["block_fts_data"] == "" {
+		t.Fatal("the reference index is empty")
+	}
+	for _, n := range []int{1, 7, 512} {
+		got := build(n)
+		if len(got) != len(want) {
+			t.Fatalf("batch %d: %d tables, want %d", n, len(got), len(want))
+		}
+		for name := range want {
+			if got[name] != want[name] {
+				t.Errorf("batch %d changed table %s", n, name)
+			}
+		}
+	}
+}
+
+// Decoded cells are the bulk of a build's memory. When a batch is read, the
+// cells of every earlier batch of the step must already be unreachable: weak
+// pointers count the rows still held, so this does not depend on RSS.
+func TestPrefetchHoldsOneBatchOfCells(t *testing.T) {
+	f := scrolling(t, viewPage)
+	r, err := visualstore.OpenReader(f.dir)
+	must(t, err)
+	defer r.Close()
+	ctx := context.Background()
+	sel, err := r.Snapshot(ctx)
+	must(t, err)
+	views, err := r.Views(ctx, sel, 1, 1, viewPage)
+	must(t, err)
+	w := &walker{src: Source{Visual: r}, sel: sel, rowDoc: map[int64]int{}, screens: map[int64][]int64{}}
+	var given []weak.Pointer[castexport.Cell]
+	batches := 0
+	held := func() (n int) {
+		runtime.GC()
+		for _, p := range given {
+			if p.Value() != nil {
+				n++
+			}
+		}
+		return n
+	}
+	w.rowCells = func(ctx context.Context, sel visualstore.Selection, ids []int64) (map[int64][]castexport.Cell, error) {
+		batches++
+		if len(ids) > rowBatch {
+			t.Errorf("batch %d asks for %d rows, want at most %d", batches, len(ids), rowBatch)
+		}
+		if n := held(); n != 0 {
+			t.Errorf("%d of %d earlier rows are still held as cells at batch %d", n, len(given), batches)
+		}
+		got, err := r.RowCells(ctx, sel, ids)
+		for _, cells := range got {
+			given = append(given, weak.Make(&cells[0]))
+		}
+		return got, err
+	}
+	texts, err := w.prefetch(ctx, views, -1)
+	must(t, err)
+	if len(texts) != len(given) || batches < 5 {
+		t.Fatalf("%d texts of %d rows in %d batches", len(texts), len(given), batches)
+	}
+	if n := held(); n != 0 {
+		t.Errorf("prefetch returned with %d rows still held as cells", n)
+	}
+	runtime.KeepAlive(texts)
 }
