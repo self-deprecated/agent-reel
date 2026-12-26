@@ -299,25 +299,53 @@ test("children that never exit: 4 processes and at most 32 waiting events", asyn
   expect(stuck.events()[4].tool.name).toBe("t991");
 });
 
+test("a queue full of late events makes room for a fresh one", async () => {
+  const t = await setup({ exit: "never" });
+  for (let i = 0; i < 32; i++) await toolPart(t.bus, "ses_root", `call_${i}`, "running", `t${i}`);
+  t.clock.t += 500;
+  for (let i = 32; i < 36; i++) await toolPart(t.bus, "ses_root", `call_${i}`, "running", `t${i}`); // 32 wait
+  t.clock.t += 1001;
+  await toolPart(t.bus, "ses_root", "call_36", "running", "fresh");
+  t.spawns[0].child.emit("exit", 0, null);
+  expect(t.events().slice(4).map(e => e.tool.name)).toEqual(["fresh"]);
+});
+
 test("session ends go out at once behind stuck children, a full queue and an empty bucket", async () => {
   const t = await setup({ exit: "never" });
   await created(t.bus, "ses_a");
   await created(t.bus, "ses_b");
-  for (let i = 0; i < 32; i++) await toolPart(t.bus, "ses_a", `call_${i}`, "running");
-  t.clock.t += 1000;
-  for (let i = 32; i < 100; i++) await toolPart(t.bus, "ses_a", `call_${i}`, "running");
+  for (let i = 0; i < 30; i++) await toolPart(t.bus, "ses_a", `call_${i}`, "running");
+  t.clock.t += 500; // 4 tokens: 4 run, 32 wait, none left
+  for (let i = 30; i < 100; i++) await toolPart(t.bus, "ses_a", `call_${i}`, "running");
   expect(t.spawns.length).toBe(4);
   await t.hooks.dispose();
   expect(t.events().slice(4)).toEqual([ev("session.end", "ses_a"), ev("session.end", "ses_b")]);
-  for (const s of [...t.spawns]) s.child.emit("exit", 0, null);
-  expect(t.spawns.length).toBe(6); // nothing follows the session ends
-  // Many sessions: 8 children at most, the other ends wait for them.
-  const many = await setup({ exit: "never" });
-  for (let i = 0; i < 12; i++) await created(many.bus, `ses_${i}`);
-  await many.hooks.dispose();
-  expect(many.spawns.length).toBe(8);
-  for (let i = 0; i < many.spawns.length; i++) many.spawns[i].child.emit("exit", 0, null);
-  expect(many.events().slice(4)).toEqual(Array.from({ length: 12 }, (_, i) => ev("session.end", `ses_${i}`)));
+  t.clock.t += 125; // one token: the ends took none
+  await toolPart(t.bus, "ses_c", "call_c", "running");
+  for (let i = 0; i < t.spawns.length; i++) t.spawns[i].child.emit("exit", 0, null);
+  // Nothing that waited before the session ends follows them.
+  expect(t.events().slice(6)).toEqual([ev("tool.start", "ses_c", { tool: { name: "bash" } })]);
+});
+
+test("waiting session ends keep their reserve of 8 children, also over a second dispose", async () => {
+  const ends = n => Array.from({ length: n }, (_, i) => ev("session.end", `ses_${i}`));
+  const t = await setup({ exit: "never" });
+  for (let i = 0; i < 12; i++) await created(t.bus, `ses_${i}`); // 4 run and stay stuck
+  await t.hooks.dispose();
+  await t.hooks.dispose();
+  expect(t.events().slice(4)).toEqual(ends(4));
+  for (let i = 4; i < 12; i++) {
+    t.spawns[i].child.emit("exit", 0, null); // each exit starts the next end
+    expect(t.events().slice(4)).toEqual(ends(Math.min(i + 1, 12)));
+  }
+  // Without stuck children the first exit already starts the ninth end.
+  const free = await setup({ exit: "never" });
+  for (let i = 0; i < 12; i++) await created(free.bus, `ses_${i}`);
+  for (let i = 0; i < free.spawns.length; i++) free.spawns[i].child.emit("exit", 0, null);
+  await free.hooks.dispose();
+  expect(free.events().slice(12)).toEqual(ends(8));
+  free.spawns[12].child.emit("exit", 0, null);
+  expect(free.events().slice(12)).toEqual(ends(9));
 });
 
 test("a missing areel fails each admitted event once", async () => {

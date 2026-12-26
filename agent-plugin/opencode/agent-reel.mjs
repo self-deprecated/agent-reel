@@ -59,7 +59,7 @@ export default async function agentReel(_input, options) {
   // is a subagent. Unknown ids are roots.
   const sessions = new Map();
   const calls = new Map(); // "callID status" already sent
-  const queue = []; // admitted events waiting for a child: {json, at}
+  let queue = []; // admitted events waiting for a child: {json, at, last}
   let inFlight = 0, tokens = LIMITS.burst, refilled = now(), dropped = 0;
 
   // last marks a session end: OpenCode may exit right after it, so it needs no
@@ -74,18 +74,18 @@ export default async function agentReel(_input, options) {
       const json = JSON.stringify({ v: 1, agent: "opencode", event, session, ...extra });
       if (byteLength(json) >= LIMITS.bytes) return void dropped++;
       if (!last) tokens -= 1;
-      queue.push({ json, at: t });
-      drain(last ? LIMITS.ending : LIMITS.inFlight);
+      queue.push({ json, at: t, last });
+      drain();
     } catch {
       dropped++;
     }
   }
 
-  // Starts waiting events, oldest first, while fewer than max children run.
-  function drain(max = LIMITS.inFlight) {
+  // Starts waiting events, oldest first, while the oldest may have a child.
+  function drain() {
     while (queue.length > 0) {
       const late = now() - queue[0].at > LIMITS.waitMs;
-      if (!late && inFlight >= max) return;
+      if (!late && inFlight >= (queue[0].last ? LIMITS.ending : LIMITS.inFlight)) return;
       const { json } = queue.shift();
       if (late) dropped++;
       else start(json);
@@ -210,8 +210,10 @@ export default async function agentReel(_input, options) {
     },
     dispose: async () => {
       try {
-        // Waiting events would delay the session ends, or follow them.
-        dropped += queue.splice(0).length;
+        // Other waiting events would delay the session ends, or follow them.
+        const ends = queue.filter(e => e.last);
+        dropped += queue.length - ends.length;
+        queue = ends;
         for (const [sid, s] of sessions) if (s.parent === null) send("session.end", sid, {}, true);
         sessions.clear();
       } catch { dropped++; }
