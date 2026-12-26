@@ -188,13 +188,11 @@ func (j *composeJob) prepareLayout(i int, check bool) (ComposeChunkResult, error
 		sr := &res.Slots[s]
 		sr.Rect = &rect
 		spec := layoutSpec{Rect: rect, Kind: "terminal", Cfg: composeConfig{Theme: pres.Theme, Cursor: pres.Cursor, Padding: pres.Padding}}
-		load := func(url string) error {
-			specJS, err := jsonJS(spec)
-			if err != nil {
-				return err
-			}
-			return j.eval(`loadSlot(`+strconv.Itoa(s)+`,`+specJS+`,`+strconv.Quote(url)+`)`, nil)
+		call := func(url string) string {
+			specJS, _ := jsonJS(spec)
+			return `loadSlot(` + strconv.Itoa(s) + `,` + specJS + `,` + strconv.Quote(url) + `)`
 		}
+		load := func(url string) error { return j.eval(call(url), nil) }
 		if slot.Cast == nil {
 			sr.Kind, sr.Images = "image", len(slot.Images)
 			spec.Kind = "image"
@@ -213,12 +211,9 @@ func (j *composeJob) prepareLayout(i int, check bool) (ComposeChunkResult, error
 			unmeasured, sr.Geometries = nil, j.result.Chunks[i].Slots[s].Geometries
 		}
 		for _, g := range unmeasured {
-			if err := load(`/geometry/` + strconv.Itoa(g.Cols) + `x` + strconv.Itoa(g.Rows) + `.cast`); err != nil {
-				return res, fmt.Errorf("chunk %d slot %d preflight %dx%d: official player could not load it", i+1, s+1, g.Cols, g.Rows)
-			}
-			var m Measurement
-			if err := j.eval(`measureSlot(`+strconv.Itoa(s)+`)`, &m); err != nil {
-				return res, fmt.Errorf("chunk %d slot %d preflight %dx%d: %w", i+1, s+1, g.Cols, g.Rows, err)
+			m, err := j.measure(call(`/geometry/`+strconv.Itoa(g.Cols)+`x`+strconv.Itoa(g.Rows)+`.cast`), `measureSlot(`+strconv.Itoa(s)+`)`, fmt.Sprintf("chunk %d slot %d preflight %dx%d", i+1, s+1, g.Cols, g.Rows))
+			if err != nil {
+				return res, err
 			}
 			got := m.Geometry
 			m.Geometry = g

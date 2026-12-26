@@ -119,3 +119,40 @@ func TestVideoComposeCancelDuringCheck(t *testing.T) {
 	}
 	groups.assertReaped(t, 2)
 }
+
+// Cuts of the same terminal size, theme and padding are measured once, and every
+// chunk still reports its measurement.
+func TestVideoComposeMeasuresEachSizeOnce(t *testing.T) {
+	r := integrationRenderer(t)
+	dracula, light := Presentation{Theme: composeTheme(t, "dracula")}, Presentation{Theme: composeTheme(t, "solarized-light"), Padding: 20}
+	req := ComposeRequest{Output: filepath.Join(t.TempDir(), "out.mp4"), Rate: Rate{10, 1}, Width: 640, Height: 360, Codec: "h264"}
+	for i := range 8 {
+		req.Chunks = append(req.Chunks, ClipChunk(strings.NewReader(sizedCast([]string{"60x20", "40x12"}[i/4], "")), 1, dracula, nil))
+	}
+	req.Chunks = append(req.Chunks, ClipChunk(strings.NewReader(sizedCast("60x20", "")), 1, light, nil))
+	j, ctx, cancel, dir, release, err := r.composeStart(context.Background(), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	if err := j.open(ctx, cancel, dir, nil); err != nil {
+		t.Fatal(err)
+	}
+	defer j.page.close()
+	j.sink = func(int, []byte) error { return nil }
+	if err := j.render(ctx, nil); err != nil {
+		t.Fatal(err)
+	}
+	if len(j.measured) != 3 {
+		t.Fatalf("measured %d sizes, want 3", len(j.measured))
+	}
+	for i, c := range j.result.Chunks {
+		want := []int{60, 40, 60}[i/4]
+		if g := c.Slots[0].Geometries; len(g) != 1 || g[0].Cols != want || g[0].FontPx != c.Clip.FontPx || c.Slots[0].SourceSHA256 == "" {
+			t.Errorf("chunk %d: %+v", i+1, c)
+		}
+	}
+	if a, b := j.result.Chunks[0].Clip.FontPx, j.result.Chunks[8].Clip.FontPx; a <= b {
+		t.Errorf("padding did not change the measured font: %v and %v", a, b)
+	}
+}

@@ -384,6 +384,9 @@ type composeJob struct {
 	// last is the most recently painted output frame (the outgoing side of
 	// a dissolve).
 	last []byte
+	// measured keeps each terminal size's measurement by the page call that
+	// loaded it, which holds all its layout depends on.
+	measured map[string]Measurement
 }
 
 func jsonJS(v any) (string, error) {
@@ -394,6 +397,26 @@ func jsonJS(v any) (string, error) {
 
 func (j *composeJob) eval(expr string, out any) error {
 	return chromedp.Run(j.page.browser, chromedp.Evaluate(expr, out, awaitPromise))
+}
+
+// measure loads a terminal size with the page call load and measures it with
+// the call measure, once for every distinct load.
+func (j *composeJob) measure(load, measure, where string) (Measurement, error) {
+	if m, ok := j.measured[load]; ok {
+		return m, nil
+	}
+	var m Measurement
+	if err := j.eval(load, nil); err != nil {
+		return m, fmt.Errorf("%s: official player could not load it", where)
+	}
+	if err := j.eval(measure, &m); err != nil {
+		return m, fmt.Errorf("%s: %w", where, err)
+	}
+	if j.measured == nil {
+		j.measured = map[string]Measurement{}
+	}
+	j.measured[load] = m
+	return m, nil
 }
 
 // prepareChunk preflights every geometry of chunk i with its presentation,
@@ -438,12 +461,9 @@ func (j *composeJob) prepareChunk(i int, check bool) (ComposeChunkResult, error)
 			unmeasured, slot.Geometries = nil, j.result.Chunks[i].Slots[0].Geometries
 		}
 		for _, g := range unmeasured {
-			if err := j.eval(`loadChunk('/geometry/`+strconv.Itoa(g.Cols)+`x`+strconv.Itoa(g.Rows)+`.cast',`+cfg+`)`, nil); err != nil {
-				return res, fmt.Errorf("chunk %d preflight %dx%d: official player could not load it", i+1, g.Cols, g.Rows)
-			}
-			var m Measurement
-			if err := j.eval(`measure()`, &m); err != nil {
-				return res, fmt.Errorf("chunk %d preflight %dx%d: %w", i+1, g.Cols, g.Rows, err)
+			m, err := j.measure(`loadChunk('/geometry/`+strconv.Itoa(g.Cols)+`x`+strconv.Itoa(g.Rows)+`.cast',`+cfg+`)`, `measure()`, fmt.Sprintf("chunk %d preflight %dx%d", i+1, g.Cols, g.Rows))
+			if err != nil {
+				return res, err
 			}
 			measured := m.Geometry
 			m.Geometry = g
