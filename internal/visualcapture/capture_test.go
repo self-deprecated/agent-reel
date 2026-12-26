@@ -989,6 +989,81 @@ func TestHungHelperIsAPlainFailure(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
+// Batch growth: a fast source shares syncs, within the flush age
+
+func TestBatchDue(t *testing.T) {
+	limits := Defaults()
+	const fresh, aged = 0, 500 * time.Millisecond
+	for _, tc := range []struct {
+		name    string
+		records int
+		age     time.Duration
+		logical int64
+		want    bool
+	}{
+		{"below the count", 255, time.Hour, 0, false},
+		{"at the count after a quiet spell", 256, aged, 0, true},
+		{"at the count right after a commit", 256, fresh, 0, false},
+		{"below the cap right after a commit", 4095, fresh, 0, false},
+		{"at the cap", 4096, fresh, 0, true},
+		{"logical flush ignores wall time", 256, fresh, limits.FlushAge.Nanoseconds(), true},
+	} {
+		c := &Capture{limits: limits, uncommitted: tc.records, committedAt: time.Now().Add(-tc.age), flushEvery: tc.logical}
+		if tc.age == fresh {
+			c.committedAt = time.Now().Add(time.Hour) // no scheduling delay ages it
+		}
+		if got := c.batchDue(); got != tc.want {
+			t.Errorf("%s: due %t, want %t", tc.name, got, tc.want)
+		}
+	}
+}
+
+// A burst commits once per catchupBatches*BatchRecords records, and the exit
+// commits the rest: the ticker and the batch age are far away.
+func TestBurstSharesCommits(t *testing.T) {
+	limits := testLimits()
+	limits.BatchRecords = 4
+	cfg := config(recordingDir(t), 1, limits)
+	hook := &hookedWriter{}
+	s := startSession(t, cfg, fakes(newFakeTerminal(20, 4), hook))
+	s.write(castHeader(20, 4))
+	const events = 3*catchupBatches*4 + 10
+	for i := range events {
+		s.write(castEvent("0.001", "o", fmt.Sprintf("event %d", i)))
+	}
+	waitFor(t, "the full batches", func() bool { return s.c.Stats().Views == events-10+1 })
+	s.write(castEvent("0.001", "x", "0"))
+	if err := s.finish(); err != nil {
+		t.Fatal(err)
+	}
+	if got := hook.commits.Load(); got != 1+3+1 {
+		t.Fatalf("%d commits, want the header, 3 full batches and the exit", got)
+	}
+	ack := loadAck(t, cfg.Acknowledged)
+	matches(t, ack, snapshot(t, cfg.Store))
+	if rep := verify(t, cfg.Store, ack); rep.Counts.Views != events+1 {
+		t.Fatalf("verified %d views, want %d", rep.Counts.Views, events+1)
+	}
+}
+
+// A burst that stops short of its batch is committed by the ticker, not held
+// for more records.
+func TestTickerCommitsAGrowingBatch(t *testing.T) {
+	limits := testLimits()
+	limits.BatchRecords, limits.FlushAge = 4, 200*time.Millisecond
+	s := startSession(t, config(recordingDir(t), 1, limits), fakes(newFakeTerminal(20, 4), nil))
+	s.write(castHeader(20, 4))
+	for i := range 6 {
+		s.write(castEvent("0.001", "o", fmt.Sprintf("event %d", i)))
+	}
+	waitFor(t, "the ticker commit", func() bool { return s.c.Stats().Views == 7 })
+	s.write(castEvent("0.001", "x", "0"))
+	if err := s.finish(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// ---------------------------------------------------------------------------
 // A9: readers cannot block the writer
 
 func TestReaderDisconnectDoesNotBlockCapture(t *testing.T) {
