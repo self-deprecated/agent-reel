@@ -9,16 +9,46 @@ const setStatus = (text, problem = false, state = '') => {
   status.toggleAttribute('data-problem', problem);
   if (state) status.dataset.state = state; else delete status.dataset.state;
 };
+const pad = n => String(n).padStart(2, '0');
+const clock = seconds => {
+  const s = Math.max(0, Math.floor(seconds));
+  return s >= 3600 ? `${Math.floor(s / 3600)}:${pad(Math.floor(s / 60) % 60)}:${pad(s % 60)}` : `${pad(Math.floor(s / 60))}:${pad(s % 60)}`;
+};
 let onTime = () => {};
 if (frame) {
   const live = frame.dataset.mode === 'live';
   let deadline;
   const clearDeadline = () => { clearTimeout(deadline); deadline = undefined; };
+  let position = Number(new URL(frame.dataset.src, location.href).searchParams.get('at')) || 0;
+  // A stopped history offers one way on: its segment's saved footage from the
+  // same position, opened only by the user. One request asks why it stopped;
+  // nothing here retries.
+  const offerReopen = async () => {
+    const link = document.createElement('a');
+    link.className = 'notice-action'; link.dataset.historyReopen = '';
+    link.href = frame.dataset.reopen + String(Math.floor(position * 1000) / 1000);
+    link.textContent = `Try again from ${clock(position)}`;
+    status.after(link);
+    try {
+      const response = await fetch(frame.dataset.history, { method: 'HEAD', cache: 'no-store', credentials: 'same-origin' });
+      if (response.status !== 410) return;
+      setStatus('This saved view has expired. The recording may have grown since.', true, 'unavailable');
+      link.textContent = `Continue from ${clock(position)}`;
+    } catch {
+      setStatus('Playback stopped: the library is not answering.', true, 'unavailable');
+    }
+  };
+  let stopped = false;
   const unavailable = () => {
     clearDeadline();
+    if (stopped) return;
+    stopped = true;
     frame.remove(); // Hard disposal includes the vendor's pending retry timers.
     if (live) setStatus('Live unavailable or ended. Retry, or play the recording from the start.', true, 'unavailable');
-    else setStatus('Playback unavailable. The selected history may not be complete or supported.', true, 'unavailable');
+    else {
+      setStatus('Playback unavailable. The selected history may not be complete or supported.', true, 'unavailable');
+      void offerReopen();
+    }
   };
   const armDeadline = () => {
     if (deadline === undefined) deadline = setTimeout(unavailable, live ? 14900 : 60000);
@@ -37,7 +67,7 @@ if (frame) {
         else { clearDeadline(); setStatus('Ended', false, 'ended'); }
         break;
       case 'offline': case 'error': unavailable(); break;
-      case 'time': if (Number.isFinite(event.data.time)) onTime(event.data.time); break;
+      case 'time': if (Number.isFinite(event.data.time)) { position = event.data.time; onTime(position); } break;
     }
   });
   armDeadline();
@@ -130,7 +160,6 @@ if (liveClock && document.querySelector('#terminal-frame, #still-frame')) {
   const parts = liveClock.dataset.liveClock.split(':').map(Number);
   if (parts.length >= 2 && parts.every(Number.isFinite)) {
     const base = parts.reduce((total, part) => total * 60 + part, 0), started = Date.now();
-    const pad = n => String(n).padStart(2, '0');
     setInterval(() => {
       const s = base + Math.floor((Date.now() - started) / 1000);
       liveClock.textContent = s >= 3600 ? `${Math.floor(s / 3600)}:${pad(Math.floor(s / 60) % 60)}:${pad(s % 60)}` : `${Math.floor(s / 60)}:${pad(s % 60)}`;
@@ -149,11 +178,6 @@ if (rail) {
   const segments = Number(rail.dataset.segments);
   const history = rail.dataset.mode === 'history';
   const recording = rail.dataset.recording;
-  const pad = n => String(n).padStart(2, '0');
-  const clock = seconds => {
-    const s = Math.max(0, Math.floor(seconds));
-    return s >= 3600 ? `${Math.floor(s / 3600)}:${pad(Math.floor(s / 60) % 60)}:${pad(s % 60)}` : `${pad(Math.floor(s / 60))}:${pad(s % 60)}`;
-  };
   const labels = { you: 'You', agent: 'Agent replied', tool: 'Tool result', other: 'Mark' };
   // A mark that declares its own label (areel mark, /reel mark, an agent's mark) is named by it.
   const name = mark => typeof mark.label === 'string' && mark.label.trim() ? mark.label.trim() : labels[mark.who] ?? 'Mark';

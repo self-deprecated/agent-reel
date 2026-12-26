@@ -62,6 +62,8 @@ type historyStoredCutoff struct {
 // at a time. Reads renew a 30-minute idle lease, never the selected source
 // cutoff; a full store evicts the least recently used cutoff. A paused tab
 // whose lease expires gets an explicit refusal; it never starts following Live.
+// Only a sealed recording's cutoff may be pinned again under its token, by the
+// owner of the bindings (libraryHistory.restore).
 // Parent must Close on shutdown, including hijacked-stream shutdown paths.
 type HistoryStore struct {
 	mu               sync.Mutex
@@ -99,7 +101,13 @@ func (s *HistoryStore) pin(ctx context.Context, build func(context.Context) (his
 // build gate, so concurrent pins of the same source share one cutoff) reuse may
 // name a held token; its selection is returned, its lease renewed, and build
 // is not called.
-func (s *HistoryStore) pinReuse(ctx context.Context, reuse func(context.Context) (string, bool), build func(context.Context) (historyCutoff, error)) (selection HistorySelection, err error) {
+func (s *HistoryStore) pinReuse(ctx context.Context, reuse func(context.Context) (string, bool), build func(context.Context) (historyCutoff, error)) (HistorySelection, error) {
+	return s.pinNamed(ctx, reuse, build, nil)
+}
+
+// pinNamed is pinReuse with an optional token for the cutoff build returned;
+// an empty one is random. A cutoff already held under that token is kept.
+func (s *HistoryStore) pinNamed(ctx context.Context, reuse func(context.Context) (string, bool), build func(context.Context) (historyCutoff, error), name func() string) (selection HistorySelection, err error) {
 	if build == nil {
 		return selection, fmt.Errorf("history requires a cutoff builder")
 	}
@@ -173,12 +181,20 @@ func (s *HistoryStore) pinReuse(ctx context.Context, reuse func(context.Context)
 	if cutoff == nil {
 		return selection, fmt.Errorf("history builder returned no cutoff")
 	}
-	var token [16]byte
-	if _, err = rand.Read(token[:]); err != nil {
-		_ = cutoff.Close()
-		return selection, err
+	key := ""
+	if name != nil {
+		key = name()
 	}
-	key := hex.EncodeToString(token[:])
+	if key == "" {
+		var token [16]byte
+		if _, err = rand.Read(token[:]); err != nil {
+			_ = cutoff.Close()
+			return selection, err
+		}
+		key = hex.EncodeToString(token[:])
+	} else if held, e := s.Selection(key); e == nil {
+		return held, cutoff.Close()
+	}
 	s.mu.Lock()
 	if s.closed || ctx.Err() != nil {
 		s.mu.Unlock()
