@@ -2,6 +2,7 @@ package redact
 
 import (
 	"fmt"
+	"maps"
 	"math/rand"
 	"reflect"
 	"regexp"
@@ -140,6 +141,22 @@ func (w *writer) variants(s string) []string {
 	swapped := slices.Clone(r)
 	swapped[i] = rune(' ' + w.Intn('~'-' '))
 	return append(out, string(swapped))
+}
+
+// The tests below go through Presets(), while Compile accepts whatever
+// presetMatchers holds. The two must name the same presets, or one could be
+// used without being tested.
+func TestPresetsListsEveryPreset(t *testing.T) {
+	listed := slices.Sorted(slices.Values(Presets()))
+	defined := slices.Sorted(maps.Keys(presetMatchers))
+	if !slices.Equal(listed, defined) {
+		t.Errorf("Presets() lists %q, presetMatchers defines %q", listed, defined)
+	}
+	for _, preset := range defined {
+		if len(presetMatchers[preset]) == 0 {
+			t.Errorf("preset %q has no matchers", preset)
+		}
+	}
 }
 
 // Every preset matcher, one by one: the generator must produce accepted
@@ -286,8 +303,11 @@ func TestFold(t *testing.T) {
 // once folded, and returns it. It walks the regexp's own program together with
 // the progress towards a literal, so finding none is a proof, not a sample.
 // Assertions such as \b count as satisfied, which only allows more texts.
+// Literals it cannot reason about (see provable) count as absent, so a list
+// that relies on one is refused.
 func avoids(t testing.TB, expr string, lits []string) (string, bool) {
 	t.Helper()
+	lits = slices.DeleteFunc(slices.Clone(lits), func(lit string) bool { return !provable(lit) })
 	re, err := syntax.Parse(expr, syntax.Perl) // as regexp.Compile does
 	if err != nil {
 		t.Fatal(err)
@@ -322,7 +342,7 @@ func avoids(t testing.TB, expr string, lits []string) (string, bool) {
 			todo = append(todo, step{state{inst.Out, s.tail}, s.text}, step{state{inst.Arg, s.tail}, s.text})
 		case syntax.InstCapture, syntax.InstEmptyWidth, syntax.InstNop:
 			todo = append(todo, step{state{inst.Out, s.tail}, s.text})
-		default: // one rune
+		default: // one rune (accepts)
 			for folded, r := range foldedRunes(&inst) {
 				tail := s.tail + folded
 				if slices.ContainsFunc(lits, func(lit string) bool { return strings.HasSuffix(tail, lit) }) {
@@ -336,6 +356,28 @@ func avoids(t testing.TB, expr string, lits []string) (string, bool) {
 		}
 	}
 	return "", false
+}
+
+// provable reports whether lit is something avoids can follow: folded,
+// non-empty ASCII. Other runes are all "\xff" to it, and "" is in every text.
+func provable(lit string) bool {
+	return lit != "" && lit == fold(lit) && !strings.ContainsFunc(lit, func(r rune) bool { return r >= 0x80 })
+}
+
+// accepts reports whether inst, one that consumes a rune, takes r, as the
+// regexp package decides it: MatchRune is for InstRune only.
+func accepts(inst *syntax.Inst, r rune) bool {
+	switch inst.Op {
+	case syntax.InstRune:
+		return inst.MatchRune(r)
+	case syntax.InstRune1:
+		return r == inst.Rune[0]
+	case syntax.InstRuneAny:
+		return true
+	case syntax.InstRuneAnyNotNL:
+		return r != '\n'
+	}
+	panic("not a rune instruction: " + inst.String())
 }
 
 // lastFolding is the last rune that folds to ASCII (checked by TestFold).
@@ -357,7 +399,7 @@ func foldedRunes(inst *syntax.Inst) map[string]rune {
 		if len(f) > 1 {
 			f = "\xff"
 		}
-		if _, ok := out[f]; !ok && inst.MatchRune(r) {
+		if _, ok := out[f]; !ok && accepts(inst, r) {
 			out[f] = r
 		}
 	}
@@ -422,12 +464,45 @@ func TestAvoidsFindsCounterexamples(t *testing.T) {
 		{`\bfoo\b`, []string{"foo"}, true},
 		{`caf\x{e9}`, []string{"caf"}, true},
 		{`[^a]`, []string{"b"}, false},
+		{`a.b`, []string{"a\nb"}, false},
+		// Not folded, non-empty ASCII: never proven.
+		{`漢`, []string{"\xff"}, false},
+		{`\x{e9}`, []string{"\u00e9"}, false},
+		{`foo`, []string{""}, false},
+		{`foo|漢`, []string{"foo", "\xff"}, false},
 	} {
 		if text, ok := avoids(t, tc.expr, tc.lits); ok == tc.proven {
 			t.Errorf("%s with %q: proven %v, want %v (%q)", tc.expr, tc.lits, !ok, tc.proven, text)
 		} else if ok && !regexp.MustCompile(tc.expr).MatchString(text) {
 			t.Errorf("%s: counterexample %q does not match", tc.expr, text)
 		}
+	}
+}
+
+// accepts must agree with the regexp package for each kind of instruction that
+// consumes a rune.
+func TestAcceptsAgreesWithRegexp(t *testing.T) {
+	seen := map[syntax.InstOp]bool{}
+	for _, expr := range []string{`a`, `(?i)k`, `(?i)s`, `(?i)\x{e9}`, `[a-cx]`, `[^a]`, `\s`, `.`, `(?s).`} {
+		parsed, err := syntax.Parse(expr, syntax.Perl)
+		if err != nil {
+			t.Fatal(err)
+		}
+		prog, err := syntax.Compile(parsed.Simplify())
+		if err != nil {
+			t.Fatal(err)
+		}
+		inst := &prog.Inst[prog.Start]
+		seen[inst.Op] = true
+		re := regexp.MustCompile(`\A(?:` + expr + `)\z`)
+		for r := rune(0); r <= lastFolding; r++ {
+			if got, want := accepts(inst, r), re.MatchString(string(r)); got != want {
+				t.Errorf("%s (%s): accepts %q is %v, want %v", expr, inst, r, got, want)
+			}
+		}
+	}
+	if len(seen) != 4 {
+		t.Errorf("tested %d kinds of rune instruction, want 4", len(seen))
 	}
 }
 
