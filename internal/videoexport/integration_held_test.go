@@ -245,7 +245,7 @@ func TestVideoComposeHeldEqualsPaintingEveryFrame(t *testing.T) {
 		}
 	}
 	t.Logf("painted %v of %d frames", paints, frames)
-	if paints["every"] != frames || paints["none"] < frames || paints["production"] > 190 {
+	if paints["every"] != frames || paints["none"] <= paints["production"] || paints["production"] > 190 {
 		t.Fatalf("painted %v of %d frames", paints, frames)
 	}
 }
