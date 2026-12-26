@@ -20,6 +20,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"sync"
 	"unicode"
 	"unicode/utf8"
 )
@@ -96,6 +97,14 @@ type matcher struct {
 	group int
 	// check, when set, must accept the masked text.
 	check func(string) bool
+	// need returns the literals a row must have for re to match (required),
+	// derived on first use. None means re always runs.
+	need func() []clause
+}
+
+func newMatcher(re *regexp.Regexp, check func(string) bool) matcher {
+	return matcher{re: re, group: re.SubexpIndex(SecretGroup), check: check,
+		need: sync.OnceValue(func() []clause { return required(re.String()) })}
 }
 
 type compiled struct {
@@ -208,7 +217,7 @@ func Compile(rules []Rule) (*Set, error) {
 			if re.MatchString("") {
 				return nil, fmt.Errorf("%s: pattern %q matches empty text", where, r.Pattern)
 			}
-			c.matchers = []matcher{{re: re, group: re.SubexpIndex(SecretGroup)}}
+			c.matchers = []matcher{newMatcher(re, nil)}
 			c.replace = Mask
 		default:
 			return nil, fmt.Errorf("%s: needs preset or pattern", where)
@@ -283,8 +292,12 @@ func (s *Set) Find(text string) ([]Span, []int) {
 		}
 		return offsets[b]
 	}
+	folded := fold(text)
 	for i, c := range s.rules {
 		for _, m := range c.matchers {
+			if !possible(m.need(), folded) {
+				continue
+			}
 			for _, loc := range m.re.FindAllStringSubmatchIndex(text, -1) {
 				a, b := loc[0], loc[1]
 				if m.group > 0 {
@@ -372,8 +385,7 @@ func presetReplace(name string) string {
 }
 
 func must(expr string, check func(string) bool) matcher {
-	re := regexp.MustCompile(expr)
-	return matcher{re: re, group: re.SubexpIndex(SecretGroup), check: check}
+	return newMatcher(regexp.MustCompile(expr), check)
 }
 
 // Secrets preset building blocks. A keyword is a whole word of the key: it
