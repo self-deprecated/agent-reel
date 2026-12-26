@@ -223,14 +223,14 @@ func TestVisualDurablePreviewCache(t *testing.T) {
 	}
 	// Size bound: an oversized still is refused, and entries stay within bounds.
 	c.load = func(context.Context, string, string) (visualDurableStill, error) {
-		return visualDurableStill{cast: make([]byte, libraryPreviewCastMax+1)}, nil
+		return visualDurableStill{cast: string(make([]byte, libraryPreviewCastMax+1))}, nil
 	}
 	c.Invalidate(g.id)
 	if _, e = c.Get(context.Background(), g.id); !errors.Is(e, errOverviewSize) {
 		t.Fatal("oversized still cached", e)
 	}
 	c.load = func(context.Context, string, string) (visualDurableStill, error) {
-		return visualDurableStill{cast: make([]byte, libraryPreviewCastMax)}, nil
+		return visualDurableStill{cast: string(make([]byte, libraryPreviewCastMax))}, nil
 	}
 	for i := 0; i < 40; i++ {
 		if _, e = c.Get(context.Background(), fmt.Sprintf("%032x", i)); e != nil {
