@@ -801,6 +801,15 @@ func spawn(store *Store, v State, self string) error {
 	}
 	return fmt.Errorf("holder did not become reachable; inspect %s: %w", filepath.Join(dir, "holder.log"), e)
 }
+
+// ensureKeeps reports whether ensure leaves the target's current recording v
+// as it is. Only an explicit start or resume clears suppression, and leaving
+// `recording` sets it, so the persisted state decides. Any other state, such as
+// `starting` after a caller died before its start, may still launch capture.
+func ensureKeeps(v State) bool {
+	return v.ID != "" && (v.Suppressed || v.Status == "recording" || v.Status == "stopped")
+}
+
 func (s *Store) Control(ctx context.Context, t Target, command, self, binding string) (State, error) {
 	// Final sealed reads have no writer to serialize with. In particular,
 	// status/ensure must not create the library lock beside an immutable file.
@@ -838,6 +847,11 @@ func (s *Store) Control(ctx context.Context, t Target, command, self, binding st
 			}
 		} else if e != nil {
 			return e
+		}
+		if s.Gate != nil && !(command == "ensure" && ensureKeeps(v)) {
+			if e = s.Gate(); e != nil {
+				return e
+			}
 		}
 		if v.ID != "" && !(v.Status == "stopped" && (command == "start" || command == "resume")) {
 			result, e = s.controlExisting(v, command)
