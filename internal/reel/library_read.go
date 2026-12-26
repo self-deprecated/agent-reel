@@ -186,6 +186,11 @@ func libraryStateAny(root, id string, g *libraryGuard) (State, string, error) {
 	if e != nil {
 		return State{}, "", e
 	}
+	return libraryStateAt(root, id, loc, g)
+}
+
+// libraryStateAt is libraryStateAny for a recording already located.
+func libraryStateAt(root, id string, loc recordingLocation, g *libraryGuard) (State, string, error) {
 	dir := loc.Path
 	if loc.Kind == "dir" {
 		for _, p := range []string{root, filepath.Join(root, "recordings"), dir} {
@@ -195,6 +200,7 @@ func libraryStateAny(root, id string, g *libraryGuard) (State, string, error) {
 		}
 	}
 	var stateRaw, launchRaw []byte
+	var e error
 	if loc.Kind == "sealed" {
 		f, se := seal.Open(loc.Path)
 		if se != nil {
@@ -475,7 +481,86 @@ type libraryPage struct {
 	Items             []libraryRecording `json:"items"`
 }
 
-func libraryList(ctx context.Context, root, after string, limit int) (page libraryPage, err error) {
+// Bounds of the sealed recordings' summaries one library server retains.
+const (
+	librarySealedRowsMax     = libraryEntriesMax
+	librarySealedRowsMaxSize = 8 << 20
+)
+
+// libraryListRow reads one listed recording. sealed, when set, retains the
+// summaries of sealed recordings: a sealed state is always stopped or
+// interrupted (seal.Open refuses any other), so its summary never depends on
+// the time it was made. On an error the row is the unavailable one.
+func libraryListRow(root, id string, g *libraryGuard, sealed *sealedCache[libraryRecording]) (libraryRecording, error) {
+	row := libraryRecording{ID: id, Metadata: "unavailable", PersistedStatus: "unknown", LiveHealth: "not-checked", DateSource: "unknown", DurationSource: "unknown"}
+	loc, e := libraryLocate(root, id, g)
+	if e != nil {
+		return row, e
+	}
+	read := func() (libraryRecording, int, error) {
+		s, _, e := libraryStateAt(root, id, loc, g)
+		if e != nil {
+			return libraryRecording{}, 0, e
+		}
+		if fe := requireVisualFormat(s.Format); fe != nil {
+			// Listed, never read further: no preview, link or format.
+			unsupported := row
+			unsupported.Metadata, unsupported.Reason = "unsupported", fe.Error()
+			return unsupported, 0, nil
+		}
+		v := librarySummary(s)
+		return v, v.textBytes(), nil
+	}
+	var v libraryRecording
+	if loc.Kind == "sealed" {
+		v, e = sealed.load(id, loc.Path, read)
+		v = v.clone()
+	} else {
+		v, _, e = read()
+	}
+	if e != nil {
+		return row, e
+	}
+	if v.Metadata == "observed" {
+		v = v.withSize(loc.Path)
+	}
+	return v, nil
+}
+
+// clone copies what a listed summary points to. Summaries have no segments,
+// lifecycle or links yet; those are filled in per request.
+func (v libraryRecording) clone() libraryRecording {
+	v.Target = clonePointer(v.Target)
+	v.Context = clonePointer(v.Context)
+	v.RecordedAt = clonePointer(v.RecordedAt)
+	v.EndedAt = clonePointer(v.EndedAt)
+	v.DurationSeconds = clonePointer(v.DurationSeconds)
+	return v
+}
+func clonePointer[T any](p *T) *T {
+	if p == nil {
+		return nil
+	}
+	v := *p
+	return &v
+}
+
+// textBytes is the size of a listed summary's variable-length text.
+func (v libraryRecording) textBytes() int {
+	n := len(v.Repository) + len(v.Workspace)
+	if v.Target != nil {
+		n += len(v.Target.Backend) + len(v.Target.Instance) + len(v.Target.Name)
+	}
+	if v.Context != nil {
+		n += len(v.Context.WorkingDirectory) + len(v.Context.JJMain) + len(v.Context.JJMainSource)
+	}
+	return n
+}
+
+func libraryList(ctx context.Context, root, after string, limit int) (libraryPage, error) {
+	return libraryListCached(ctx, root, after, limit, nil)
+}
+func libraryListCached(ctx context.Context, root, after string, limit int, sealed *sealedCache[libraryRecording]) (page libraryPage, err error) {
 	defer func() {
 		if err != nil {
 			page = libraryPage{}
@@ -506,18 +591,9 @@ func libraryList(ctx context.Context, root, after string, limit int) (page libra
 	sort.Strings(ordered)
 	page.MoreObserved = len(ordered) > limit
 	for _, id := range ordered[:min(limit, len(ordered))] {
-		s, path, re := libraryStateAny(root, id, g)
+		row, re := libraryListRow(root, id, g, sealed)
 		if errors.Is(re, errActivityListBudget) || errors.Is(re, errActivityListWork) || ctx.Err() != nil {
 			return page, ctxOrError(ctx, re)
-		}
-		row := libraryRecording{ID: id, Metadata: "unavailable", PersistedStatus: "unknown", LiveHealth: "not-checked", DateSource: "unknown", DurationSource: "unknown"}
-		if re == nil {
-			if fe := requireVisualFormat(s.Format); fe != nil {
-				// Listed, never read further: no preview, link or format.
-				row.Metadata, row.Reason = "unsupported", fe.Error()
-			} else {
-				row = librarySummary(s).withSize(path)
-			}
 		}
 		page.Items = append(page.Items, row)
 		page.NextAfter = id

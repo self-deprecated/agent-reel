@@ -216,7 +216,10 @@ type libraryCatalogCache struct {
 	root     string
 	rootInfo os.FileInfo
 	cache    *overviewCache[libraryCatalogKey, []byte]
-	list     func(context.Context, string, string, int) (libraryPage, error)
+	// sealed outlives the two-second observations: a refresh proves each
+	// sealed file unchanged instead of authenticating it again.
+	sealed *sealedCache[libraryRecording]
+	list   func(context.Context, string, string, int) (libraryPage, error)
 }
 
 // One instance per library server, shared by all catalog viewers. Up to eight
@@ -233,7 +236,11 @@ func newLibraryCatalogCache(root string) (*libraryCatalogCache, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &libraryCatalogCache{root: root, rootInfo: st, cache: newOverviewCache[libraryCatalogKey, []byte](8, 4<<20, 2), list: libraryList}, nil
+	sealed := newSealedCache[libraryRecording](librarySealedRowsMax, librarySealedRowsMaxSize)
+	list := func(ctx context.Context, root, after string, limit int) (libraryPage, error) {
+		return libraryListCached(ctx, root, after, limit, sealed)
+	}
+	return &libraryCatalogCache{root: root, rootInfo: st, cache: newOverviewCache[libraryCatalogKey, []byte](8, 4<<20, 2), sealed: sealed, list: list}, nil
 }
 func (c *libraryCatalogCache) rootValid() error {
 	st, err := activityListDirectory(c.root)
