@@ -472,6 +472,7 @@ func blankScreen(cols, rows int) castexport.Screen {
 type visualWindowRender struct {
 	c     *visualHistoryCutoff
 	ctx   context.Context
+	read  visualstore.ScreenFunc // this render's own: it may hold verified rows
 	cells int64
 	out   bytes.Buffer
 }
@@ -480,7 +481,7 @@ func (r *visualWindowRender) screen(v visualstore.ViewRecord) (castexport.Screen
 	if r.c.config.onScreen != nil {
 		r.c.config.onScreen()
 	}
-	s, err := r.c.reader.Screen(r.ctx, r.c.sel, v.ScreenID)
+	s, err := r.read(r.ctx, r.c.sel, v.ScreenID)
 	if err != nil {
 		return castexport.Screen{}, err
 	}
@@ -528,7 +529,7 @@ func (c *visualHistoryCutoff) renderWindow(ctx context.Context, number int) ([]b
 		c.config.onRender()
 	}
 	w := c.windows[number]
-	r := &visualWindowRender{c: c, ctx: ctx}
+	r := &visualWindowRender{c: c, ctx: ctx, read: c.reader.NearbyScreens()}
 	previous := blankScreen(c.cols, c.rows)
 	if w.hasPrev {
 		var err error

@@ -9,8 +9,8 @@ import (
 	"github.com/self-deprecated/agent-reel/internal/castexport"
 )
 
-// verifiedRowBytes is the memory one sealed reader may spend on verified rows,
-// over both generations. A screen of the largest valid geometry decodes to
+// verifiedRowBytes is the memory one sealed reader, or one NearbyScreens of a
+// live store, may spend on verified rows, over both generations. A screen of the largest valid geometry decodes to
 // 512 KiB, so each generation holds at least one whole screen.
 const verifiedRowBytes = 2 << 20
 
@@ -25,13 +25,14 @@ type verifiedRow struct {
 	hash  []byte
 }
 
-// verifiedRows keeps recently shown rows of one immutable sealed file, decoded
-// and already checked against their recorded hashes: consecutive screens share
-// most of their rows. A row's cells are kept from its second read on; the first
-// only notes its ID, so output that scrolls past once is not copied. Rows enter
-// young; when young holds half the budget it becomes old, and the previous old
-// is dropped with every row not shown since. Nothing outside this type may keep
-// or modify a row's cells. A nil *verifiedRows holds nothing.
+// verifiedRows keeps recently shown rows of one immutable sealed file, or of a
+// live store for the length of one NearbyScreens, decoded and already checked
+// against their recorded hashes: consecutive screens share most of their rows.
+// A row's cells are kept from its second read on; the first only notes its ID,
+// so output that scrolls past once is not copied. Rows enter young; when young
+// holds half the budget it becomes old, and the previous old is dropped with
+// every row not shown since. Nothing outside this type may keep or modify a
+// row's cells. A nil *verifiedRows holds nothing.
 type verifiedRows struct {
 	limit      int
 	mu         sync.Mutex
