@@ -4,7 +4,10 @@ import (
 	"bytes"
 	"os"
 	"path/filepath"
+	"strings"
+	"syscall"
 	"testing"
+	"time"
 )
 
 func peekFixture(t *testing.T) (file, state []byte) {
@@ -75,5 +78,86 @@ func TestPeekStateRefusesCutFiles(t *testing.T) {
 	}
 	if _, e := PeekState(filepath.Join(t.TempDir(), "missing.areel")); e == nil {
 		t.Fatal("missing file accepted")
+	}
+}
+
+// A schema that only names the right tables is refused before they are queried:
+// a generated column or a scan could cost any amount of memory and time.
+func TestPeekStateRefusesOtherSchemas(t *testing.T) {
+	good, _ := peekFixture(t)
+	for name, change := range map[string]string{
+		"generated manifest": `CREATE TABLE s AS SELECT * FROM seal; DROP TABLE seal;
+			CREATE TABLE seal(id INTEGER PRIMARY KEY CHECK(id = 1), manifest TEXT GENERATED ALWAYS AS (replace(hex(zeroblob(1000)), '0', hex(zeroblob(1000)))) VIRTUAL, digest BLOB NOT NULL) STRICT;
+			INSERT INTO seal(id,digest) SELECT id,digest FROM s; DROP TABLE s`,
+		"generated data": `CREATE TABLE s AS SELECT name FROM source_files; DROP TABLE source_files;
+			CREATE TABLE source_files(name TEXT PRIMARY KEY, data BLOB GENERATED ALWAYS AS (zeroblob(1000000)) VIRTUAL) STRICT;
+			INSERT INTO source_files(name) SELECT name FROM s; DROP TABLE s`,
+		// The same rows, and the right digests, without the keys or the types.
+		"seal without key":         "CREATE TABLE s AS SELECT * FROM seal; DROP TABLE seal; CREATE TABLE seal(id,manifest,digest); INSERT INTO seal SELECT * FROM s; DROP TABLE s",
+		"source_files without key": "CREATE TABLE s AS SELECT * FROM source_files; DROP TABLE source_files; CREATE TABLE source_files(name,data); INSERT INTO source_files SELECT * FROM s; DROP TABLE s",
+		"view":                     "ALTER TABLE seal RENAME TO s; CREATE VIEW seal AS SELECT * FROM s",
+		"extra index":              "CREATE INDEX extra ON seal(manifest)",
+	} {
+		t.Run(name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "other.areel")
+			must(t, os.WriteFile(path, good, 0600))
+			db := rawDB(t, path)
+			_, e := db.Exec(change)
+			must(t, e)
+			must(t, db.Close())
+			if _, e = PeekState(path); e == nil || !strings.HasPrefix(e.Error(), "schema: ") {
+				t.Fatalf("PeekState: %v", e)
+			}
+			if _, e = Open(path); e == nil || !strings.HasPrefix(e.Error(), "schema: ") {
+				t.Fatalf("Open: %v", e)
+			}
+		})
+	}
+}
+
+// What Open refuses by path is not opened for a ranking either. SQLite would
+// wait on the FIFO forever and follow the link.
+func TestPeekStateRefusesUnsafePaths(t *testing.T) {
+	good, _ := peekFixture(t)
+	id := strings.Repeat("a", 32)
+	for name, tc := range map[string]struct {
+		file string
+		make func(path string) error
+	}{
+		"fifo":      {"x.areel", func(path string) error { must(t, os.Remove(path)); return syscall.Mkfifo(path, 0600) }},
+		"directory": {"x.areel", func(path string) error { must(t, os.Remove(path)); return os.Mkdir(path, 0700) }},
+		"symlink": {"x.areel", func(path string) error {
+			must(t, os.Rename(path, path+".target"))
+			return os.Symlink(path+".target", path)
+		}},
+		"readable by others": {"x.areel", func(path string) error { return os.Chmod(path, 0644) }},
+		"wal sibling":        {"x.areel", func(path string) error { return os.WriteFile(path+"-wal", nil, 0600) }},
+		"shm sibling":        {"x.areel", func(path string) error { return os.WriteFile(path+"-shm", nil, 0600) }},
+		"journal sibling":    {"x.areel", func(path string) error { return os.WriteFile(path+"-journal", nil, 0600) }},
+		"temporary name":     {".x.areel.tmp-0123456789abcdef", nil},
+		"salvage name":       {".x.areel.salvage-0123456789abcdef", nil},
+		"deleting name":      {"." + id + ".deleting-0123456789abcdef", nil},
+	} {
+		t.Run(name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), tc.file)
+			must(t, os.WriteFile(path, good, 0600))
+			if tc.make != nil {
+				must(t, tc.make(path))
+			}
+			refused := make(chan [2]error, 1)
+			go func() {
+				_, peek := PeekState(path)
+				_, open := Open(path)
+				refused <- [2]error{peek, open}
+			}()
+			select {
+			case e := <-refused:
+				if e[0] == nil || e[1] == nil || e[0].Error() != e[1].Error() {
+					t.Fatalf("PeekState: %v; Open: %v", e[0], e[1])
+				}
+			case <-time.After(20 * time.Second):
+				t.Fatal("still waiting on the file")
+			}
+		})
 	}
 }

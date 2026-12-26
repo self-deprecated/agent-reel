@@ -249,6 +249,10 @@ func CheckSealedFile(path string) error {
 	return nil
 }
 
+// CheckSealedPath is the part of CheckSealedFile that opens nothing: an owned,
+// regular 0600 file without journal siblings.
+func CheckSealedPath(path string) error { return sealedPrivate(path) }
+
 // OpenSealed opens an immutable sealed file through the ordinary Reader API.
 func OpenSealed(path string) (*Reader, error) {
 	if err := CheckSealedFile(path); err != nil {

@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -79,7 +80,14 @@ func latestClone(t *testing.T, template State, from, to, id string, start time.T
 	if e != nil {
 		t.Fatal(e)
 	}
-	latestEdit(t, to, func(db *sql.DB) error {
+	latestEmbed(t, to, template.ID, id, raw)
+}
+
+// latestEmbed makes raw the state of the sealed file at path, and id its
+// recording in place of was, under digests that match.
+func latestEmbed(t *testing.T, path, was, id string, raw []byte) {
+	t.Helper()
+	latestEdit(t, path, func(db *sql.DB) error {
 		var old []byte
 		var manifest string
 		if e := db.QueryRow("SELECT data FROM source_files WHERE name='state.json'").Scan(&old); e != nil {
@@ -89,7 +97,7 @@ func latestClone(t *testing.T, template State, from, to, id string, start time.T
 			return e
 		}
 		sum := func(b []byte) string { s := sha256.Sum256(b); return base64.StdEncoding.EncodeToString(s[:]) }
-		manifest = strings.ReplaceAll(strings.Replace(manifest, sum(old), sum(raw), 1), template.ID, id)
+		manifest = strings.ReplaceAll(strings.Replace(manifest, sum(old), sum(raw), 1), was, id)
 		digest := sha256.Sum256([]byte(manifest))
 		for _, q := range []struct {
 			sql  string
@@ -147,6 +155,23 @@ var latestDamage = map[string]func(t *testing.T, path string){
 	"identity":     latestSQL("UPDATE meta SET value='" + strings.Repeat("0", 32) + "' WHERE key='recording'"),
 	"launch":       latestSQL("UPDATE source_files SET data=CAST('{}' AS BLOB) WHERE name='launch.json'"),
 	"extra table":  latestSQL("CREATE TABLE other(x)"),
+	"fifo": func(t *testing.T, path string) {
+		if e := os.Remove(path); e != nil {
+			t.Fatal(e)
+		}
+		if e := syscall.Mkfifo(path, 0600); e != nil {
+			t.Fatal(e)
+		}
+	},
+	"symlink": func(t *testing.T, path string) {
+		if e := os.Rename(path, path+".target"); e != nil {
+			t.Fatal(e)
+		}
+		if e := os.Symlink(path+".target", path); e != nil {
+			t.Fatal(e)
+		}
+	},
+	"generated column": latestSQL("CREATE TABLE s AS SELECT * FROM seal; DROP TABLE seal; CREATE TABLE seal(id INTEGER PRIMARY KEY, manifest TEXT GENERATED ALWAYS AS (replace(hex(zeroblob(1000)),'0',hex(zeroblob(1000)))) VIRTUAL, digest BLOB); INSERT INTO seal(id,digest) SELECT id,digest FROM s; DROP TABLE s"),
 	// A view must not be queried: this one never ends.
 	"endless view": latestSQL("DROP TABLE seal; CREATE VIEW seal AS WITH RECURSIVE r(id) AS (SELECT 2 UNION ALL SELECT id+1 FROM r) SELECT id,'' AS manifest,x'' AS digest FROM r"),
 }
@@ -320,8 +345,69 @@ func TestLatestFileChangedAfterRanking(t *testing.T) {
 	}
 }
 
+// A state past the full reader's token bound is left to it, not decoded: its
+// small empty segments would take far more memory than the file.
+func TestLatestLeavesWideStateToFullRead(t *testing.T) {
+	template, from := sealedTemplate(t)
+	root := latestLibrary(t)
+	base := time.Date(2026, 3, 1, 0, 0, 0, 0, time.UTC)
+	old, wide := strings.Repeat("a", 32), strings.Repeat("b", 32)
+	latestClone(t, template, from, latestName(root, "{id}", old), old, base)
+	path := latestName(root, "{id}", wide)
+	latestClone(t, template, from, path, wide, base.Add(time.Hour))
+	raw, e := seal.PeekState(path)
+	if e != nil {
+		t.Fatal(e)
+	}
+	many := bytes.Replace(raw, []byte(`"segments":[`), []byte(`"segments":[`+strings.Repeat("{},", activityListTokensMax)), 1)
+	if len(many) == len(raw) {
+		t.Fatal("no segments to widen")
+	}
+	latestEmbed(t, path, wide, wide, many)
+	if got, e := seal.PeekState(path); e != nil || !bytes.Equal(got, many) {
+		t.Fatalf("wide state not embedded: %v", e)
+	}
+	if at, ok := peekStarted(root, wide, newLibraryGuard(t.Context())); ok {
+		t.Fatalf("wide state ranked at %v", at)
+	}
+	if got := latestAgrees(t, root, "{id}"); got != old {
+		t.Fatalf("latest %s", got)
+	}
+}
+
+// A recording recovered after an interruption is ranked and selected like any
+// other sealed one, also beside its directory.
+func TestLatestRecoveredInterrupted(t *testing.T) {
+	g, _ := sealedControlFixture(t, true)
+	for _, beside := range []bool{true, false} {
+		if !beside {
+			if e := os.RemoveAll(g.dir); e != nil {
+				t.Fatal(e)
+			}
+		}
+		store := &Store{Root: g.root, SealName: "{id}"}
+		v, e := store.read(g.id)
+		if e != nil || v.Status != "interrupted" {
+			t.Fatalf("%+v %v", v, e)
+		}
+		rows := store.rank([]string{g.id})
+		if len(rows) != 1 || rows[0].read || rows[0].at.IsZero() || !rows[0].at.Equal(recordingStarted(v)) {
+			t.Fatalf("ranked %+v, started %v", rows, recordingStarted(v))
+		}
+		if got := latestAgrees(t, g.root, "{id}"); got != g.id {
+			t.Fatalf("latest %s", got)
+		}
+	}
+}
+
 // Losing the light read shows as full reads, not as a wrong answer.
 func TestLatestRanksWithoutFullReads(t *testing.T) {
+	for _, tpl := range []string{"{id}", "{target}-{id}"} {
+		t.Run(tpl, func(t *testing.T) { latestRanksLightly(t, tpl) })
+	}
+}
+
+func latestRanksLightly(t *testing.T, tpl string) {
 	template, from := sealedTemplate(t)
 	root := latestLibrary(t)
 	var ids []string
@@ -329,12 +415,12 @@ func TestLatestRanksWithoutFullReads(t *testing.T) {
 	for i := range 8 {
 		id := fmt.Sprintf("%032x", i)
 		ids = append(ids, id)
-		latestClone(t, template, from, latestName(root, "{id}", id), id, base.Add(time.Duration(i)*time.Hour))
-		raw, e := seal.PeekState(latestName(root, "{id}", id))
+		latestClone(t, template, from, latestName(root, tpl, id), id, base.Add(time.Duration(i)*time.Hour))
+		raw, e := seal.PeekState(latestName(root, tpl, id))
 		if e != nil {
 			t.Fatal(e)
 		}
-		f, e := seal.Open(latestName(root, "{id}", id))
+		f, e := seal.Open(latestName(root, tpl, id))
 		if e != nil {
 			t.Fatal(e)
 		}
@@ -343,7 +429,7 @@ func TestLatestRanksWithoutFullReads(t *testing.T) {
 		}
 		_ = f.Close()
 	}
-	rows := (&Store{Root: root, SealName: "{id}"}).rank(ids)
+	rows := (&Store{Root: root, SealName: tpl}).rank(ids)
 	if len(rows) != len(ids) {
 		t.Fatalf("ranked %d of %d", len(rows), len(ids))
 	}
@@ -352,5 +438,5 @@ func TestLatestRanksWithoutFullReads(t *testing.T) {
 			t.Fatalf("ranked %+v", row)
 		}
 	}
-	latestAgrees(t, root, "{id}")
+	latestAgrees(t, root, tpl)
 }

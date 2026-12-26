@@ -1,6 +1,7 @@
 package reel
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -207,7 +208,11 @@ func peekStarted(root, id string, g *libraryGuard) (at time.Time, ok bool) {
 		return at, false
 	}
 	// Plain decoding is enough to rank: Store.read, which selects, decodes the
-	// same bytes strictly into the same type.
+	// same bytes strictly into the same type. It also bounds their tokens, which
+	// outnumber the commas outside strings, so leave it any state past that.
+	if bytes.Count(raw, []byte{','}) >= activityListTokensMax {
+		return at, false
+	}
 	var v State
 	if json.Unmarshal(raw, &v) != nil || v.ID != id {
 		return at, false
