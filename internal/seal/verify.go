@@ -67,9 +67,11 @@ var expected struct {
 	err  error
 }
 
-func schemaRows(ctx context.Context, q interface {
+type querier interface {
 	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
-}, d *doctor, max int) ([]string, error) {
+}
+
+func schemaRows(ctx context.Context, q querier, d *doctor, max int) ([]string, error) {
 	rows, err := q.QueryContext(ctx, "SELECT type,name,tbl_name,COALESCE(sql,'') FROM sqlite_schema ORDER BY type,name")
 	if err != nil {
 		return nil, err
@@ -93,7 +95,7 @@ func schemaRows(ctx context.Context, q interface {
 	}
 	return out, rows.Err()
 }
-func exactSchema(ctx context.Context, tx *sql.Tx, d *doctor) error {
+func exactSchema(ctx context.Context, q querier, d *doctor) error {
 	expected.once.Do(func() {
 		db, err := sql.Open("sqlite", ":memory:")
 		if err != nil {
@@ -111,7 +113,7 @@ func exactSchema(ctx context.Context, tx *sql.Tx, d *doctor) error {
 	if expected.err != nil {
 		return expected.err
 	}
-	got, err := schemaRows(ctx, tx, d, len(expected.rows))
+	got, err := schemaRows(ctx, q, d, len(expected.rows))
 	if err != nil {
 		return err
 	}
