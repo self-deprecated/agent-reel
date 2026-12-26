@@ -295,7 +295,7 @@ func (r *Renderer) startPage(ctx context.Context, cancel context.CancelFunc, dir
 	go func() { defer close(served); _ = server.Serve(listener) }()
 	p.closers = append(p.closers, func() { _ = server.Close(); <-served })
 	profile := filepath.Join(dir, "profile")
-	options := append(chromedp.DefaultExecAllocatorOptions[:], chromedp.ExecPath(r.config.Chromium), chromedp.UserDataDir(profile), chromedp.WindowSize(width, height), chromedp.Flag("host-resolver-rules", "MAP * ~NOTFOUND, EXCLUDE 127.0.0.1"), chromedp.Flag("proxy-server", origin), chromedp.Flag("proxy-bypass-list", "127.0.0.1"), chromedp.Flag("js-flags", "--max-old-space-size=512"), chromedp.Flag("disable-crash-reporter", true), chromedp.Flag("disable-breakpad", true), crashDumpEnv(dir), chromedp.ModifyCmdFunc(ownCommand))
+	options := append(chromedp.DefaultExecAllocatorOptions[:], chromedp.ExecPath(r.config.Chromium), chromedp.WSURLReadTimeout(BrowserStart), chromedp.UserDataDir(profile), chromedp.WindowSize(width, height), chromedp.Flag("host-resolver-rules", "MAP * ~NOTFOUND, EXCLUDE 127.0.0.1"), chromedp.Flag("proxy-server", origin), chromedp.Flag("proxy-bypass-list", "127.0.0.1"), chromedp.Flag("js-flags", "--max-old-space-size=512"), chromedp.Flag("disable-crash-reporter", true), chromedp.Flag("disable-breakpad", true), crashDumpEnv(dir), chromedp.ModifyCmdFunc(ownCommand))
 	if r.config.NoSandbox {
 		options = append(options, chromedp.NoSandbox)
 	}
