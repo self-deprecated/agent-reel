@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -105,6 +106,9 @@ func startTestHolder(t *testing.T, observer *stopOutcomeObserver) (*Store, State
 	}
 	return store, state, dir, finished
 }
+
+// expectHolderExit requires the holder to end and to leave no accept goroutine.
+// It looks at the whole process, so no other holder may be alive.
 func expectHolderExit(t *testing.T, finished <-chan error) {
 	t.Helper()
 	select {
@@ -114,9 +118,13 @@ func expectHolderExit(t *testing.T, finished <-chan error) {
 		}
 		// The goroutine may still be on its way out for an instant.
 		stacks := make([]byte, 1<<20)
-		for deadline := time.Now().Add(3 * time.Second); bytes.Contains(stacks[:runtime.Stack(stacks, true)], []byte("acceptControl")); time.Sleep(time.Millisecond) {
+		for deadline := time.Now().Add(3 * time.Second); ; time.Sleep(time.Millisecond) {
+			n := runtime.Stack(stacks, true)
+			if !bytes.Contains(stacks[:n], []byte("acceptControl")) {
+				break
+			}
 			if time.Now().After(deadline) {
-				t.Fatalf("holder left its accept goroutine:\n%s", stacks)
+				t.Fatalf("holder left its accept goroutine:\n%s", stacks[:n])
 			}
 		}
 	case <-time.After(3 * time.Second):
@@ -137,24 +145,28 @@ func expectHolderListening(t *testing.T, dir string, finished <-chan error) {
 
 // expectHolderAsleep waits for the test's one holder to reach its select and
 // requires it to stay there, whichever channel could keep waking it. Its health
-// tick must be out of reach.
+// tick must be out of reach. An earlier test's holder may still be on its way
+// out; only looks that find a single holder count.
 func expectHolderAsleep(t *testing.T) {
 	t.Helper()
 	stacks := make([]byte, 1<<20)
 	deadline := time.Now().Add(3 * time.Second)
 	for asleep := 0; asleep < 50; time.Sleep(time.Millisecond) {
-		holder := ""
+		var holders []string
 		for stack := range strings.SplitSeq(string(stacks[:runtime.Stack(stacks, true)]), "\n\n") {
 			if strings.Contains(stack, ".holdWithActivity(") {
-				holder = stack
+				holders = append(holders, stack)
 			}
 		}
-		state, _, _ := strings.Cut(holder, "\n")
+		all := strings.Join(holders, "\n\n")
+		state, _, _ := strings.Cut(all, "\n")
 		switch {
-		case strings.Contains(state, "[select"):
+		case len(holders) == 1 && strings.Contains(state, "[select"):
 			asleep++
+		case len(holders) > 1 && time.Now().Before(deadline):
+			asleep = 0
 		case asleep > 0 || time.Now().After(deadline):
-			t.Fatalf("holder is awake with nothing to do, or gone:\n%s", holder)
+			t.Fatalf("holder is awake with nothing to do, gone, or not the only one:\n%s", all)
 		}
 	}
 }
@@ -319,13 +331,21 @@ func TestHolderSleepsWhileStateCannotBeWritten(t *testing.T) {
 	if err := errors.Join(os.Rename(path, saved), os.Mkdir(path, 0700)); err != nil {
 		t.Fatal(err)
 	}
+	// Also after a failure below, before startTestHolder's cleanup stops the
+	// holder: a stop whose state cannot be written does not end it.
+	restore := sync.OnceValue(func() error { return errors.Join(os.Remove(path), os.Rename(saved, path)) })
+	t.Cleanup(func() {
+		if err := restore(); err != nil {
+			t.Error(err)
+		}
+	})
 	failure := errors.New("capture failed while its observer runs")
 	observer.failure.Store(&failure)
 	if _, err := call(dir, "status"); err == nil || !strings.Contains(err.Error(), "state persistence failed") {
 		t.Fatalf("failed state write hidden: %v", err)
 	}
 	expectHolderAsleep(t)
-	if err := errors.Join(os.Remove(path), os.Rename(saved, path)); err != nil {
+	if err := restore(); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := call(dir, "status"); err != nil {
