@@ -269,7 +269,7 @@ func (h *libraryHandler) serveHistory(ctx context.Context, w http.ResponseWriter
 		libraryError(w, status)
 		return
 	}
-	w.Header().Set("Content-Length", strconv.Itoa(len(raw)))
+	raw = libraryEncode(w, r, raw)
 	if r.Method != http.MethodHead {
 		_, _ = w.Write(raw)
 	}

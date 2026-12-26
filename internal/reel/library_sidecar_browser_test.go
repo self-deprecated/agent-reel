@@ -1517,7 +1517,10 @@ func sidecarResumeHook(t *testing.T, s *sidecarLibrary, on *atomic.Bool) func(ht
 			return false
 		}
 		rec := httptest.NewRecorder()
-		s.g.h.ServeHTTP(rec, r)
+		// The body is rewritten below: ask for it plain.
+		plain := r.Clone(r.Context())
+		plain.Header.Del("Accept-Encoding")
+		s.g.h.ServeHTTP(rec, plain)
 		body := rec.Body.Bytes()
 		if rec.Code == http.StatusOK {
 			resumed, err := sidecarResumed(body)
@@ -1750,7 +1753,10 @@ func sidecarLongerSegmentHook(t *testing.T, s *sidecarLibrary, extra time.Durati
 			return false
 		}
 		rec := httptest.NewRecorder()
-		s.g.h.ServeHTTP(rec, r)
+		// The body is rewritten below: ask for it plain.
+		plain := r.Clone(r.Context())
+		plain.Header.Del("Accept-Encoding")
+		s.g.h.ServeHTTP(rec, plain)
 		body := rec.Body.Bytes()
 		if rec.Code == http.StatusOK {
 			longer, err := sidecarLongerSegment(body, extra)

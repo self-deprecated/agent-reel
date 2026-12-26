@@ -1,6 +1,7 @@
 package reel
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"embed"
 	"encoding/hex"
@@ -10,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 )
 
 // Fixed embedded resources only. No directory listing, filesystem server or
@@ -64,7 +66,9 @@ func libraryAssetTag(file string, raw []byte) string {
 // response (no-store), assets are cacheable with revalidation: a strong ETag
 // of the embedded bytes and Cache-Control no-cache, so a browser keeps the
 // ~700 KB player and font and a revalidation answers 304 without a body,
-// while a new binary's assets are still picked up at once.
+// while a new binary's assets are still picked up at once. The gzip form is a
+// representation of its own, with its own ETag; a Range is of the
+// representation the request selects.
 func serveLibraryAsset(w http.ResponseWriter, r *http.Request) {
 	spec := libraryAssets[r.URL.Path]
 	raw, e := libraryWeb.ReadFile(spec.file)
@@ -73,6 +77,16 @@ func serveLibraryAsset(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	tag := libraryAssetTag(spec.file, raw)
+	encoding := ""
+	if len(raw) >= libraryCompressMin {
+		w.Header().Set("Vary", "Accept-Encoding")
+		if libraryAcceptsGzip(r) {
+			if body := libraryAssetGzip(spec.file, raw); body != nil {
+				raw, encoding = body, "gzip"
+				tag = strings.TrimSuffix(tag, `"`) + `-gzip"`
+			}
+		}
+	}
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("ETag", tag)
 	w.Header().Set("Content-Type", spec.mime)
@@ -81,7 +95,14 @@ func serveLibraryAsset(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusNotModified)
 		return
 	}
+	if encoding != "" {
+		w.Header().Set("Content-Encoding", encoding)
+	}
 	w.Header().Set("Content-Length", strconv.Itoa(len(raw)))
+	if r.Method == http.MethodGet && r.Header.Get("Range") != "" {
+		http.ServeContent(w, r, "", time.Time{}, bytes.NewReader(raw))
+		return
+	}
 	if r.Method != http.MethodHead {
 		_, _ = w.Write(raw)
 	}
