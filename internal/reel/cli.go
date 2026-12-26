@@ -390,12 +390,32 @@ func lifecycleCLI(args []string, out, errOut io.Writer) error {
 	}
 	// The tool-baseline gate precedes capture, not status/control of existing recordings.
 	if command == "start" || command == "ensure" || command == "resume" {
-		if e = backends[t.Backend].(captureChecker).Check(ctx); e != nil {
-			return e
+		gated := false
+		store.Gate = func() error {
+			if gated {
+				return nil
+			}
+			if e := backends[t.Backend].(captureChecker).Check(ctx); e != nil {
+				return e
+			}
+			// Declared start context for library grouping: the caller's working
+			// directory and a bounded read-only jj lookup. Unknown stays unknown.
+			store.Context = recordingContextNow(ctx)
+			gated = true
+			return nil
 		}
-		// Declared start context for library grouping: the caller's working
-		// directory and a bounded read-only jj lookup. Unknown stays unknown.
-		store.Context = recordingContextNow(ctx)
+		// Run it here, outside the library lock, unless ensure has nothing to
+		// start. Control decides again under the lock.
+		keeps := false
+		if command == "ensure" {
+			v, e := store.current(t)
+			keeps = e == nil && ensureKeeps(v)
+		}
+		if !keeps {
+			if e = store.Gate(); e != nil {
+				return e
+			}
+		}
 	}
 	self, e := os.Executable()
 	if e != nil {
