@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"strconv"
 	"strings"
@@ -78,12 +79,20 @@ func unhex(t *testing.T, s string) []byte {
 	return b
 }
 
+// verifyStore verifies a store that must reach a verdict, and requires the
+// verifier without a row table to reach the identical report.
 func verifyStore(t *testing.T, dir string, expect *Expectation) Report {
 	t.Helper()
 	rep, err := Verify(context.Background(), dir, expect, DefaultLimits())
 	if err != nil {
 		t.Fatalf("verify %s: %v (%+v)", dir, err, rep)
 	}
+	withoutRowTable(func() {
+		slow, err := Verify(context.Background(), dir, expect, DefaultLimits())
+		if err != nil || !reflect.DeepEqual(rep, slow) {
+			t.Fatalf("row table changed the report of %s:\n with    %+v\n without %+v (%v)", dir, rep, slow, err)
+		}
+	})
 	return rep
 }
 
@@ -816,7 +825,7 @@ func TestCorruption(t *testing.T) {
 				t.Fatal("the reader served damaged content")
 			}
 			dst := filepath.Join(t.TempDir(), "salvaged")
-			out, err := Salvage(context.Background(), dir, dst, DefaultLimits())
+			out, err := salvageStore(t, dir, dst)
 			if err != nil {
 				t.Fatalf("salvage: %v (%+v)", err, out)
 			}
@@ -1291,7 +1300,7 @@ func TestSalvageAcrossSegments(t *testing.T) {
 		t.Fatalf("verified events %d", rep.Prefix.Events)
 	}
 	dst := filepath.Join(t.TempDir(), "salvaged")
-	out, err := Salvage(context.Background(), dir, dst, DefaultLimits())
+	out, err := salvageStore(t, dir, dst)
 	if err != nil {
 		t.Fatal(err)
 	}
