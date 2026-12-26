@@ -359,8 +359,8 @@ func TestFeedInitialSnapshotProjectsHealthWithoutControl(t *testing.T) {
 	if !reflect.DeepEqual(before, activityTree(t, store.Root)) {
 		t.Fatal("feed modified the library")
 	}
-	if socket.bytes.Load() != 0 || socket.connections.Load() < 3 {
-		t.Fatalf("feed sent %d bytes over %d connections", socket.bytes.Load(), socket.connections.Load())
+	if connections, sent := socket.settled(t); connections < 3 || sent != 0 {
+		t.Fatalf("feed sent %d bytes over %d connections", sent, connections)
 	}
 	for _, dir := range []string{activeDir, pausedDir} {
 		if _, e := call(dir, "status"); e != nil {
@@ -879,7 +879,7 @@ func TestFeedOnceWritesSnapshotAndPrintsIt(t *testing.T) {
 	if !reflect.DeepEqual(before, activityTree(t, store.Root)) {
 		t.Fatal("once modified the library")
 	}
-	if socket.bytes.Load() != 0 {
+	if _, sent := socket.settled(t); sent != 0 {
 		t.Fatal("once sent bytes to the holder socket")
 	}
 	if _, e := os.Lstat(filepath.Join(runtime, feedSocketName)); !errors.Is(e, os.ErrNotExist) {
@@ -1260,8 +1260,8 @@ func TestFeedIdleCacheHitsAndInvalidation(t *testing.T) {
 		t.Fatalf("after idle refreshes: misses=%d hits=%d linkMisses=%d linkHits=%d",
 			s.cache.misses.Load(), s.cache.hits.Load(), s.cache.linkMisses.Load(), s.cache.linkHits.Load())
 	}
-	if liveSock.connections.Load() < 6 || liveSock.bytes.Load() != 0 {
-		t.Fatalf("live holder probe skipped or sent bytes: conns=%d bytes=%d", liveSock.connections.Load(), liveSock.bytes.Load())
+	if connections, sent := liveSock.settled(t); connections != 6 || sent != 0 {
+		t.Fatalf("live holder probe skipped or sent bytes: conns=%d bytes=%d", connections, sent)
 	}
 	if v, _ := feedFile(t, runtime); v.ObservedAt == nil || !v.ObservedAt.Equal(clock.now()) || v.Sequence != 1 {
 		t.Fatalf("snapshot after idle hits: %+v", v)
@@ -1372,6 +1372,38 @@ func TestFeedIdleCacheHitsAndInvalidation(t *testing.T) {
 	if rows := feedRows(t, func() []feedRecording { v, _ := feedFile(t, runtime); return v.Recordings }()); rows[targetKey(newlySealed.Target)].Holder != "sealed" {
 		t.Fatalf("transition to sealed not detected: %+v", rows[targetKey(newlySealed.Target)])
 	}
+}
+
+// A clock set back since a row or the link grouping was cached makes both read
+// again. The production clock must not carry a monotonic reading: comparisons
+// would use it and never notice.
+func TestFeedIdleCacheNoticesClockSetBack(t *testing.T) {
+	store := testStore(t)
+	listSecretState(t, store, listTarget("idle"), "paused")
+	if err := os.Mkdir(filepath.Join(store.Root, links.Dir), 0700); err != nil {
+		t.Fatal(err)
+	}
+	s, err := newFeedService(store.Root, feedRuntime(t), feedLimitsFast(), newFeedClock().now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := s.cache
+	if now := c.now(); now != now.Round(0) || time.Since(now).Abs() > time.Minute {
+		t.Fatalf("not a plain wall clock: %s", now)
+	}
+	c.grace = 0
+	check := func(step string, misses, linkMisses int64) {
+		t.Helper()
+		feedRefresh(t, s)
+		if c.misses.Load() != misses || c.linkMisses.Load() != linkMisses {
+			t.Fatalf("%s: %d row and %d link reads, want %d and %d", step, c.misses.Load(), c.linkMisses.Load(), misses, linkMisses)
+		}
+	}
+	check("first", 1, 1)
+	check("unchanged", 1, 1)
+	c.wallNow = func() time.Time { return time.Now().Round(0).Add(-time.Hour) }
+	check("clock set back", 2, 2)
+	check("unchanged after it", 2, 2)
 }
 
 func TestFeedIdleCacheRacyWindowPreventsStaleInPlaceWrite(t *testing.T) {
